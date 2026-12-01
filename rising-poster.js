@@ -446,7 +446,7 @@ function startRisingPoster(client) {
    TFT振り返り（review.html）の試合を、毎晩みんなのぶん取り込む
 
    index.js から startReviewCollector(client) で起動します（このファイルの下のほう）。
-   ・毎日 23:45（日本時間・REVIEW_AT で変更可）、LPの一斉集計（Worker・23:45）が終わるのを待ってから、LPランキングの名簿（lboard_index/lp の members）で
+   ・一定時間ごと（既定 60分・REVIEW_EVERY_MIN で変更可）に、LPランキングの名簿（lboard_index/lp の members）で
      puuid が分かっている全員の、新しい試合を Riot から取り込みます
    ・Riot には Cloudflare の Worker（/matches・/match）を通して聞きます（APIキーは Worker にあるので Bot には不要）
    ・Riot の回数制限（2分で100回）にかからないよう、1回ごとに少し待ちます。混んでいたら待ってやり直します
@@ -459,7 +459,8 @@ function startRisingPoster(client) {
    環境変数（Railway の Variables・どれも任意）
      WORKER_URL    Worker のURL（既定 https://tft-riot-proxy.moto-moto-tennis.workers.dev）
      RIOT_REGION   既定 asia
-     REVIEW_AT     毎日の取り込み時刻（既定 23:45。LP集計が終わってから始める）
+     REVIEW_EVERY_MIN  何分ごとに取り込むか（既定 60。15〜720）
+                   ※ 23:40〜23:59 は LP の一斉集計（Worker・23:45）と Riot APIキーを取り合うので取り込まない
      REVIEW_FIRST  はじめての人は直近何試合まで取り込むか（既定 40）
    ============================================================= */
 const ReviewBot = (() => {
@@ -649,7 +650,7 @@ const ReviewBot = (() => {
 
 const WORKER = (process.env.WORKER_URL || "https://tft-riot-proxy.moto-moto-tennis.workers.dev").replace(/\/+$/, "");
 const REGION = process.env.RIOT_REGION || "asia";
-const AT = /^\d{1,2}:\d{2}$/.test(process.env.REVIEW_AT || "") ? process.env.REVIEW_AT.padStart(5, "0") : "23:45";
+const EVERY_MS = Math.max(15, Math.min(720, parseInt(process.env.REVIEW_EVERY_MIN || "60", 10) || 60)) * 60 * 1000;
 const FIRST = Math.max(5, Math.min(100, parseInt(process.env.REVIEW_FIRST || "40", 10) || 40));
 const GAP_MS = 1300;           // Riot：2分で100回まで → 1.3秒に1回
 const JST = 9 * 3600 * 1000;
@@ -835,17 +836,15 @@ function startReviewCollector(client) {
     busy = true;
     try {
       const cfg = (await fsGet("review_cfg")) || {};
-      const now = new Date(Date.now() + JST), hm = now.toISOString().slice(11, 16), today = now.toISOString().slice(0, 10);
+      const now = new Date(Date.now() + JST), hm = now.toISOString().slice(11, 16);
+      // ★ 一定時間ごとに、全員の新しい試合だけを取り込む（1回で読むのは前回より後の試合だけなので軽い）
+      //   23:40〜23:59 は LP の一斉集計（Worker・23:45）と同じ Riot APIキーを使うので、回数制限で LP の記録が抜けないよう休む
+      const lpTime = hm >= "23:40";
       let reason = "";
-      if (cfg.requestAt && cfg.requestAt > (cfg.handledAt || 0)) reason = "今すぐ取り込み";
-      else if (hm >= AT && cfg.lastDay !== today) {
-        // ★ LPの一斉集計（Worker・23:45）と同じ Riot APIキーを使うので、集計が終わってから始める（回数制限で LP の記録が抜けないように）。
-        //   23:58 になっても終わっていなければ、待たずに始める
-        const lp = (await fsGet("lp")) || {};
-        if (lp.lastCollect === today || hm >= "23:58") reason = "毎日の取り込み";
-      }
+      if (cfg.requestAt && cfg.requestAt > (cfg.handledAt || 0) && !lpTime) reason = "今すぐ取り込み";
+      else if (!lpTime && Date.now() - (cfg.lastAt || 0) >= EVERY_MS) reason = "定期の取り込み";
       if (!reason) return;
-      await fsSet("review_cfg", [[["handledAt"], Date.now()], [["running"], true]].concat(reason === "毎日の取り込み" ? [[["lastDay"], today]] : []));
+      await fsSet("review_cfg", [[["handledAt"], Date.now()], [["running"], true]]);
       let res;
       try { res = await collectAll(reason); } catch (e) { res = "失敗：" + e.message; }
       await fsSet("review_cfg", [[["running"], false], [["lastAt"], Date.now()], [["lastResult"], res]]);
