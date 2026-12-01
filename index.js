@@ -14,6 +14,7 @@
    ⑥ 卒業式：管理画面「卒業証書」→「🎓 卒業式の投稿」で押すと、卒業証書・感謝状を1人ずつ投稿
       （画像は管理画面が作って Firestore に置く。文面も管理画面で編集。graduation-poster.js）
    ⑦ スタンプカード：サイトでスタンプをそろえた人を、連絡事項でお祝い（文面は管理画面「スタンプ」。stamp-poster.js）
+   ⑧ TFT振り返り：毎日23:45（LP集計のあと）、LPの名簿の全員の新しい試合を Riot から取り込む（review.html 用。投稿はしない。rising-poster.js の下のほう）
 
    ②のためにメッセージを「読む」こと、③④⑤⑥⑦の投稿以外はメッセージを送りません。
    本文は保存しません（数えた回数だけを保存します）。
@@ -42,6 +43,7 @@ const { startSnapshotPoster } = require("./snapshot-poster");
 const { startPromotePoster } = require("./promote-poster");
 const { startGraduationPoster } = require("./graduation-poster");
 const { startStampPoster } = require("./stamp-poster");
+const { startReviewCollector } = require("./rising-poster");
 
 const TOKEN = process.env.DISCORD_BOT_TOKEN;
 if (!TOKEN) {
@@ -79,6 +81,7 @@ async function messageContentEnabled() {
   startPromotePoster(client);  // ⑤ ランクアップした人を、同じ体裁の画像で連絡事項へ
   startGraduationPoster(client); // ⑥ 卒業式：卒業証書・感謝状を1人ずつ
   startStampPoster(client);      // ⑦ スタンプカードをコンプリートした人をお祝い
+  startReviewCollector(client);  // ⑧ TFT振り返り：毎日23:45（LP集計のあと） みんなの試合を取り込む
   if (withThanks) startThanksTracker(client);
   else console.warn("[thanks] MESSAGE CONTENT INTENT がオフなので、感謝ワードは数えません。" +
     "Developer Portal → Bot → MESSAGE CONTENT INTENT をオンにして、Railway で Restart してください（VC記録はこのまま動きます）");

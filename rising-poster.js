@@ -441,7 +441,358 @@ function startRisingPoster(client) {
   t.unref && t.unref();
 }
 
-module.exports = { startRisingPoster, ranking, renderCard, _rankLabel: rankLabel,
+
+/* =============================================================
+   TFT振り返り（review.html）の試合を、毎晩みんなのぶん取り込む
+
+   index.js から startReviewCollector(client) で起動します（このファイルの下のほう）。
+   ・毎日 23:45（日本時間・REVIEW_AT で変更可）、LPの一斉集計（Worker・23:45）が終わるのを待ってから、LPランキングの名簿（lboard_index/lp の members）で
+     puuid が分かっている全員の、新しい試合を Riot から取り込みます
+   ・Riot には Cloudflare の Worker（/matches・/match）を通して聞きます（APIキーは Worker にあるので Bot には不要）
+   ・Riot の回数制限（2分で100回）にかからないよう、1回ごとに少し待ちます。混んでいたら待ってやり直します
+   ・取り込んだあと、日本語名とアイコン（lboard_index/review_dict）に足りないものがあれば
+     CommunityDragon の日本語データから足します
+   ・review.html の管理者ボタン「全員ぶん今すぐ取り込む」（lboard_index/review_cfg.requestAt）でもすぐ動きます
+
+   保存の形・集計は、サイトの core.js の ReviewCore と同じ（形を変えるときは両方そろえる）。
+
+   環境変数（Railway の Variables・どれも任意）
+     WORKER_URL    Worker のURL（既定 https://tft-riot-proxy.moto-moto-tennis.workers.dev）
+     RIOT_REGION   既定 asia
+     REVIEW_AT     毎日の取り込み時刻（既定 23:45。LP集計が終わってから始める）
+     REVIEW_FIRST  はじめての人は直近何試合まで取り込むか（既定 40）
+   ============================================================= */
+const ReviewBot = (() => {
+  const R = (function () {
+
+  const MAX_KEEP = 400;             // 1人ぶん、いちばん新しい試合からこの数だけ残す（1ドキュメント1MBまでのため）
+  const CD = "https://raw.communitydragon.org/latest/";
+  const QG = { rank: "ランク", normal: "ノーマル", hyper: "ハイパーロール", du: "ダブルアップ", other: "その他" };
+  const KINDS = ["comp", "aug", "trait", "unit", "item"];
+
+  const docOf = uid => "review_" + uid;
+  const sumDoc = set => "review_s" + set;
+
+  function qg(m) {
+    const q = +m.q, t = m.type || "";
+    if (q === 1100) return "rank";
+    if (q === 1130 || t === "turbo") return "hyper";
+    if (q === 1150 || q === 1160 || t === "pairs") return "du";
+    if (q === 1090) return "normal";
+    return "other";
+  }
+  const shortVer = v => { const x = String(v || "").match(/(\d+\.\d+)/); return x ? x[1] : ""; };
+  // 主特性：銀以上で発動している特性のうち、段階がいちばん高いもの
+  function mainTrait(p) {
+    const t = (p.tr || []).filter(t => t[2] > 0 && t[4] > 1).sort((a, b) => b[2] - a[2] || b[1] - a[1] || b[3] - a[3])[0];
+    return t ? t[0] : "";
+  }
+
+  /* Riot の試合データ → 保存用の小さな形
+     me  … 本人の詳しいデータ（順位・レベル・ダメージ・オーグメント・特性・盤面）
+     lob … ほかの7人は名前・順位・レベル・主特性だけ（容量を抑えるため） */
+  function compact(raw, puuid) {
+    const info = (raw && raw.info) || {}, parts = info.participants || [];
+    const mine = parts.find(p => p.puuid === puuid);
+    if (!mine) return null;
+    const tr = p => (p.traits || []).filter(t => t.style > 0).map(t => [t.name, t.num_units, t.style, t.tier_current, t.tier_total]);
+    const name = p => p.riotIdGameName ? p.riotIdGameName + "#" + (p.riotIdTagline || "") : "プレイヤー";
+    return {
+      id: raw.metadata && raw.metadata.match_id,
+      ts: info.game_datetime || 0, len: Math.round(info.game_length || 0),
+      ver: shortVer(info.game_version), set: info.tft_set_number, q: info.queue_id != null ? info.queue_id : info.queueId, type: info.tft_game_type || "",
+      me: {
+        n: name(mine), pl: mine.placement, lv: mine.level, lr: mine.last_round, dmg: mine.total_damage_to_players || 0,
+        gold: mine.gold_left || 0, elim: mine.players_eliminated || 0, te: Math.round(mine.time_eliminated || 0),
+        aug: (mine.augments || []).filter(x => typeof x === "string"),
+        tr: tr(mine),
+        un: (mine.units || []).map(u => [u.character_id, u.tier || 1, u.rarity || 0, (u.itemNames || []).filter(x => typeof x === "string")])
+      },
+      lob: parts.filter(p => p !== mine).map(p => ({ n: name(p), pl: p.placement, lv: p.level, mt: mainTrait({ tr: tr(p) }) }))
+        .sort((a, b) => a.pl - b.pl)
+    };
+  }
+
+  // 保存してある JSON 文字列の試合をまとめて読む（新しい順）
+  function parseMatches(mMap) {
+    const out = [];
+    Object.entries(mMap || {}).forEach(([id, s]) => {
+      try { const m = typeof s === "string" ? JSON.parse(s) : s; if (m && m.me) { m.id = m.id || id; out.push(m); } } catch (e) { }
+    });
+    return out.sort((a, b) => b.ts - a.ts);
+  }
+  // 残す試合（新しいほうから MAX_KEEP 件）
+  function keepIds(list) { return list.slice().sort((a, b) => b.ts - a.ts).slice(0, MAX_KEEP).map(m => m.id); }
+
+  // 集計のキー（構成・オーグメント・特性・ユニット・アイテム）
+  function keysOf(p, k) {
+    switch (k) {
+      case "comp": { const t = mainTrait(p); return t ? [t] : []; }
+      case "aug": return Array.from(new Set(p.aug || []));
+      case "trait": return Array.from(new Set((p.tr || []).filter(t => t[2] >= 2).map(t => t[0])));
+      case "unit": return Array.from(new Set((p.un || []).map(u => u[0])));
+      case "item": return Array.from(new Set((p.un || []).reduce((a, u) => a.concat(u[3] || []), [])));
+    }
+    return [];
+  }
+
+  /* みんなの統計用の集計（1人ぶん）
+     { <セット>: { <キュー>: { n, sum, t4, w, dmg, lv, comp:{id:[回数,順位の合計,TOP4,1位]}, aug:{}, trait:{}, unit:{}, item:{} } } } */
+  function aggregate(list) {
+    const out = {};
+    list.forEach(m => {
+      if (m.set == null || !m.me) return;
+      const s = String(m.set), g = qg(m), p = m.me, pl = p.pl | 0;
+      const S = out[s] = out[s] || {};
+      const A = S[g] = S[g] || { n: 0, sum: 0, t4: 0, w: 0, dmg: 0, lv: 0, comp: {}, aug: {}, trait: {}, unit: {}, item: {} };
+      A.n++; A.sum += pl; if (pl <= 4) A.t4++; if (pl === 1) A.w++; A.dmg += p.dmg || 0; A.lv += p.lv || 0;
+      KINDS.forEach(k => keysOf(p, k).forEach(key => {
+        const r = A[k][key] = A[k][key] || [0, 0, 0, 0];
+        r[0]++; r[1] += pl; if (pl <= 4) r[2]++; if (pl === 1) r[3]++;
+      }));
+    });
+    return out;
+  }
+  // 名前とアイコンが要る id（集計のキー＋ほかの人の主特性）
+  function idsOf(list) {
+    const s = new Set();
+    list.forEach(m => {
+      const p = m.me || {};
+      KINDS.forEach(k => keysOf(p, k).forEach(x => s.add(x)));
+      (p.tr || []).forEach(t => s.add(t[0]));
+      (m.lob || []).forEach(o => { if (o.mt) s.add(o.mt); });
+    });
+    return s;
+  }
+
+  /* CommunityDragon の日本語データ（ja_jp.json）から、ids の名前・アイコン・コストを取り出す
+     ids を省略すると全部。アイコンは "game/" より後ろのパスだけ（容量を抑えるため） */
+  function dictFrom(j, ids) {
+    const d = {};
+    const want = id => !ids || ids.has(id);
+    const icon = p => p ? String(p).toLowerCase().replace(/\.(tex|dds)$/, ".png") : "";
+    const put = (id, name, ic, cost) => {
+      if (!id || !name || !want(id)) return;
+      const old = d[id];
+      if (old && old[1] && !ic) return;
+      d[id] = [String(name), icon(ic), cost || 0];
+    };
+    (j.items || []).forEach(it => put(it.apiName, it.name, it.icon));
+    const sets = [];
+    if (j.sets) Object.values(j.sets).forEach(s => sets.push(s));
+    if (Array.isArray(j.setData)) j.setData.forEach(s => sets.push(s));
+    sets.forEach(s => {
+      (s.champions || []).forEach(c => put(c.apiName, c.name, c.squareIcon || c.tileIcon || c.icon, c.cost));
+      (s.traits || []).forEach(t => put(t.apiName, t.name, t.icon));
+    });
+    return d;
+  }
+  const iconUrl = p => p ? (/^https?:/.test(p) ? p : CD + "game/" + p) : "";
+
+  return { MAX_KEEP, CD, QG, KINDS, docOf, sumDoc, qg, mainTrait, compact, parseMatches, keepIds, keysOf, aggregate, idsOf, dictFrom, iconUrl };
+  })();
+
+
+const WORKER = (process.env.WORKER_URL || "https://tft-riot-proxy.moto-moto-tennis.workers.dev").replace(/\/+$/, "");
+const REGION = process.env.RIOT_REGION || "asia";
+const AT = /^\d{1,2}:\d{2}$/.test(process.env.REVIEW_AT || "") ? process.env.REVIEW_AT.padStart(5, "0") : "23:45";
+const FIRST = Math.max(5, Math.min(100, parseInt(process.env.REVIEW_FIRST || "40", 10) || 40));
+const GAP_MS = 1300;           // Riot：2分で100回まで → 1.3秒に1回
+const JST = 9 * 3600 * 1000;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* ---------------- Firestore（REST） ---------------- */
+const fsReady = () => !!(process.env.FIREBASE_PROJECT_ID && process.env.FIREBASE_API_KEY);
+const fsBase = () => "https://firestore.googleapis.com/v1/projects/" + process.env.FIREBASE_PROJECT_ID + "/databases/(default)/documents/lboard_index/";
+function enc(x) {
+  if (x === null || x === undefined) return { nullValue: null };
+  if (typeof x === "boolean") return { booleanValue: x };
+  if (typeof x === "number") return Number.isInteger(x) ? { integerValue: String(x) } : { doubleValue: x };
+  if (Array.isArray(x)) return { arrayValue: { values: x.map(enc) } };
+  if (typeof x === "object") { const f = {}; Object.entries(x).forEach(([k, v]) => { f[k] = enc(v); }); return { mapValue: { fields: f } }; }
+  return { stringValue: String(x) };
+}
+function dec(v) {
+  if (!v) return null;
+  if ("stringValue" in v) return v.stringValue;
+  if ("integerValue" in v) return Number(v.integerValue);
+  if ("doubleValue" in v) return v.doubleValue;
+  if ("booleanValue" in v) return v.booleanValue;
+  if ("nullValue" in v) return null;
+  if ("arrayValue" in v) return (v.arrayValue.values || []).map(dec);
+  if ("mapValue" in v) { const o = {}; Object.entries(v.mapValue.fields || {}).forEach(([k, x]) => { o[k] = dec(x); }); return o; }
+  return null;
+}
+async function fsGet(doc) {
+  const r = await fetch(fsBase() + doc + "?key=" + process.env.FIREBASE_API_KEY);
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error("Firestore読み込み失敗 " + r.status);
+  const j = await r.json();
+  return dec({ mapValue: { fields: j.fields || {} } });
+}
+const seg = k => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? k : "`" + String(k).replace(/\\/g, "\\\\").replace(/`/g, "\\`") + "`");
+// pairs = [[["users","u_1"], 値], ...]  指定した場所だけ書きかえる（ほかは消さない）
+async function fsSet(doc, pairs) {
+  const fields = {}, mask = [];
+  pairs.forEach(([segs, value]) => {
+    let cur = fields;
+    segs.forEach((k, i) => {
+      if (i === segs.length - 1) cur[k] = enc(value);
+      else { cur[k] = cur[k] || { mapValue: { fields: {} } }; cur = cur[k].mapValue.fields; }
+    });
+    mask.push(segs.map(seg).join("."));
+  });
+  const q = mask.map(p => "updateMask.fieldPaths=" + encodeURIComponent(p)).join("&");
+  const r = await fetch(fsBase() + doc + "?key=" + process.env.FIREBASE_API_KEY + "&" + q, {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ fields })
+  });
+  if (!r.ok) throw new Error("Firestore書き込み失敗 " + r.status + " " + (await r.text()).slice(0, 200));
+}
+
+/* ---------------- Riot（Worker 経由） ---------------- */
+let lastCall = 0;
+async function api(path, params) {
+  const u = new URL(WORKER + path);
+  Object.entries(params).forEach(([k, v]) => u.searchParams.set(k, v));
+  u.searchParams.set("region", REGION);
+  for (let i = 0; ; i++) {
+    const wait = lastCall + GAP_MS - Date.now();
+    if (wait > 0) await sleep(wait);
+    lastCall = Date.now();
+    const r = await fetch(u.toString());
+    if (r.status === 429 && i < 6) {
+      const ra = parseInt(r.headers.get("retry-after") || "0", 10);
+      await sleep(Math.max(ra * 1000, Math.min(120000, 10000 * 2 ** i)));
+      continue;
+    }
+    if (r.status >= 500 && i < 2) { await sleep(5000); continue; }
+    if (!r.ok) throw new Error("API " + r.status + (r.status === 401 || r.status === 403 ? "（Riot APIキーの期限切れ？）" : ""));
+    return r.json();
+  }
+}
+
+/* ---------------- 1人ぶん ---------------- */
+async function collectOne(uid, m) {
+  const doc = R.docOf(uid);
+  const cur = await fsGet(doc);
+  const list = R.parseMatches(cur && cur.m);
+  const have = new Set(list.map(x => x.id));
+  const lastTs = list.length ? list[0].ts : 0;
+  // 前回より後の試合だけ（はじめての人は直近 FIRST 試合）
+  let ids = [];
+  if (lastTs) {
+    const startTime = Math.floor(lastTs / 1000) - 60;
+    for (let start = 0; start < 400; start += 100) {
+      const got = await api("/matches", { puuid: m.puuid, count: 100, start, startTime });
+      if (!Array.isArray(got)) break;
+      ids = ids.concat(got);
+      if (got.length < 100) break;
+    }
+  } else {
+    const got = await api("/matches", { puuid: m.puuid, count: FIRST });
+    ids = Array.isArray(got) ? got : [];
+  }
+  const todo = ids.filter(x => !have.has(x));
+  const add = [];
+  for (const id of todo) {
+    try { const c = R.compact(await api("/match", { matchId: id }), m.puuid); if (c && c.id) add.push(c); }
+    catch (e) { console.warn("[review] " + uid + " " + id + " " + e.message); }
+  }
+  if (!add.length && list.length) return { added: 0, list };
+
+  const all = list.concat(add);
+  const keep = new Set(R.keepIds(all));
+  const kept = all.filter(x => keep.has(x.id)).sort((a, b) => b.ts - a.ts);
+  const now = Date.now();
+  const base = [[["uid"], uid], [["name"], m.name || ""], [["riotId"], m.riotId || ""], [["puuid"], m.puuid], [["at"], now], [["lastTs"], kept.length ? kept[0].ts : 0]];
+  if (kept.length < all.length || !cur) {
+    const mm = {}; kept.forEach(x => { mm[x.id] = JSON.stringify(x); });
+    await fsSet(doc, base.concat([[["m"], mm]]));
+  } else {
+    await fsSet(doc, base.concat(add.map(x => [["m", x.id], JSON.stringify(x)])));
+  }
+  const agg = R.aggregate(kept);
+  for (const set of Object.keys(agg)) await fsSet(R.sumDoc(set), [[["users", uid], JSON.stringify(agg[set])], [["at"], now]]);
+  await fsSet("review_idx", [[["users", uid], { name: m.name || "", riotId: m.riotId || "", n: kept.length, at: now, lastTs: kept.length ? kept[0].ts : 0 }], [["at"], now]]
+    .concat(Object.keys(agg).map(k => [["sets", k], true])));
+  return { added: add.length, list: kept };
+}
+
+/* ---------------- 日本語名・アイコン ---------------- */
+let cdCache = null, cdAt = 0;
+async function updateDict(idSet) {
+  const cur = await fsGet("review_dict");
+  let d = {};
+  try { d = cur && cur.d ? JSON.parse(cur.d) : {}; } catch (e) { d = {}; }
+  const missing = new Set([...idSet].filter(id => !d[id]));
+  if (!missing.size) return 0;
+  if (!cdCache || Date.now() - cdAt > 12 * 3600 * 1000) {
+    const r = await fetch(R.CD + "cdragon/tft/ja_jp.json");
+    if (!r.ok) throw new Error("CommunityDragon " + r.status);
+    cdCache = await r.json(); cdAt = Date.now();
+  }
+  const add = R.dictFrom(cdCache, missing);
+  Object.assign(d, add);
+  await fsSet("review_dict", [[["d"], JSON.stringify(d)], [["at"], Date.now()]]);
+  return Object.keys(add).length;
+}
+
+/* ---------------- 全員ぶん ---------------- */
+async function collectAll(reason) {
+  const lp = (await fsGet("lp")) || {};
+  const members = Object.entries(lp.members || {}).filter(([, m]) => m && m.puuid);
+  const ids = new Set();
+  let added = 0, ok = 0, ng = 0;
+  for (const [uid, m] of members) {
+    try {
+      const r = await collectOne(uid, m);
+      added += r.added; ok++;
+      R.idsOf(r.list).forEach(x => ids.add(x));
+    } catch (e) { ng++; console.warn("[review] " + (m.name || uid) + " の取り込みに失敗: " + e.message); }
+  }
+  let dictN = 0, dictErr = "";
+  try { dictN = await updateDict(ids); } catch (e) { dictErr = e.message; }
+  const res = reason + "：" + ok + "人・新しい試合 " + added + "件" + (ng ? "・失敗 " + ng + "人" : "") +
+    (dictN ? "・日本語名 +" + dictN : "") + (dictErr ? "・日本語名の更新に失敗（" + dictErr + "）" : "");
+  console.log("[review] " + res);
+  return res;
+}
+
+/* ---------------- 起動 ---------------- */
+function startReviewCollector(client) {
+  let busy = false, started = false;
+  const tick = async () => {
+    if (busy || !started || !fsReady()) return;
+    busy = true;
+    try {
+      const cfg = (await fsGet("review_cfg")) || {};
+      const now = new Date(Date.now() + JST), hm = now.toISOString().slice(11, 16), today = now.toISOString().slice(0, 10);
+      let reason = "";
+      if (cfg.requestAt && cfg.requestAt > (cfg.handledAt || 0)) reason = "今すぐ取り込み";
+      else if (hm >= AT && cfg.lastDay !== today) {
+        // ★ LPの一斉集計（Worker・23:45）と同じ Riot APIキーを使うので、集計が終わってから始める（回数制限で LP の記録が抜けないように）。
+        //   23:58 になっても終わっていなければ、待たずに始める
+        const lp = (await fsGet("lp")) || {};
+        if (lp.lastCollect === today || hm >= "23:58") reason = "毎日の取り込み";
+      }
+      if (!reason) return;
+      await fsSet("review_cfg", [[["handledAt"], Date.now()], [["running"], true]].concat(reason === "毎日の取り込み" ? [[["lastDay"], today]] : []));
+      let res;
+      try { res = await collectAll(reason); } catch (e) { res = "失敗：" + e.message; }
+      await fsSet("review_cfg", [[["running"], false], [["lastAt"], Date.now()], [["lastResult"], res]]);
+    } catch (e) { console.error("[review]", e.message); }
+    finally { busy = false; }
+  };
+  const onReady = () => { if (started) return; started = true; setTimeout(tick, 20000); };
+  client.once("clientReady", onReady);
+  client.once("ready", onReady);
+  const t = setInterval(tick, 60 * 1000);
+  t.unref && t.unref();
+}
+  return { startReviewCollector, collectAll };
+})();
+
+module.exports = { startRisingPoster, startReviewCollector: ReviewBot.startReviewCollector, collectReviewAll: ReviewBot.collectAll, ranking, renderCard, _rankLabel: rankLabel,
   // スナップショットの画像投稿（snapshot-poster.js）と共通の部品
   shared: { Canvas, enc, channelFor, fsGet, fsReady, renderCard, liveAvatars, rankLabel, rankOfAbs, buildMessage, fill, md, wd, MEDAL_TXT,
     setupFonts, loadImg, rankImg, rr, star, clean, fitText, dummyPlayers, DUMMY_NOTE, shiftDay } };
