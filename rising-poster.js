@@ -672,6 +672,16 @@ async function api(path, params) {
 }
 
 /* ---------------- 1人ぶん ---------------- */
+/* ロビーのほかの7人のチャンピオン・特性・アイテム・オーグメントも、日本語名とアイコンを用意しておく
+   （review.html の試合の詳しい画面で、8人ぶんを Riot から読んで出すため） */
+const lobbyIds = new Set();
+function addLobbyIds(raw) {
+  (((raw && raw.info) || {}).participants || []).forEach(p => {
+    (p.augments || []).forEach(x => typeof x === "string" && lobbyIds.add(x));
+    (p.traits || []).forEach(t => t.style > 0 && lobbyIds.add(t.name));
+    (p.units || []).forEach(u => { lobbyIds.add(u.character_id); (u.itemNames || []).forEach(x => typeof x === "string" && lobbyIds.add(x)); });
+  });
+}
 async function collectOne(uid, m) {
   const doc = R.docOf(uid);
   const cur = await fsGet(doc);
@@ -695,7 +705,7 @@ async function collectOne(uid, m) {
   const todo = ids.filter(x => !have.has(x));
   const add = [];
   for (const id of todo) {
-    try { const c = R.compact(await api("/match", { matchId: id }), m.puuid); if (c && c.id) add.push(c); }
+    try { const raw = await api("/match", { matchId: id }); addLobbyIds(raw); const c = R.compact(raw, m.puuid); if (c && c.id) add.push(c); }
     catch (e) { console.warn("[review] " + uid + " " + id + " " + e.message); }
   }
   if (!add.length && list.length) return { added: 0, list };
@@ -742,6 +752,7 @@ async function collectAll(reason) {
   const lp = (await fsGet("lp")) || {};
   const members = Object.entries(lp.members || {}).filter(([, m]) => m && m.puuid);
   const ids = new Set();
+  lobbyIds.clear();
   let added = 0, ok = 0, ng = 0;
   for (const [uid, m] of members) {
     try {
@@ -750,6 +761,7 @@ async function collectAll(reason) {
       R.idsOf(r.list).forEach(x => ids.add(x));
     } catch (e) { ng++; console.warn("[review] " + (m.name || uid) + " の取り込みに失敗: " + e.message); }
   }
+  lobbyIds.forEach(x => ids.add(x));
   let dictN = 0, dictErr = "";
   try { dictN = await updateDict(ids); } catch (e) { dictErr = e.message; }
   const res = reason + "：" + ok + "人・新しい試合 " + added + "件" + (ng ? "・失敗 " + ng + "人" : "") +
