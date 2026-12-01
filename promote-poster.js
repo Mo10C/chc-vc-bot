@@ -140,7 +140,7 @@ async function renderRankUp(p, icons, siteUrl, day) {
 }
 
 /* 1回ぶん（1回の集計で上がった人たち）を投稿：1人につき1通・1枚 */
-async function postRun(client, run, withText, force) {
+async function postRun(client, run, withText, force, toTest) {
   const rows = (run && Array.isArray(run.rows) ? run.rows : []).filter(r => r && r.to);
   if (!rows.length) throw new Error("ランクアップした人の記録がありません");
   if (!Canvas) throw new Error("@napi-rs/canvas が入っていません");
@@ -158,7 +158,7 @@ async function postRun(client, run, withText, force) {
   });
   const live = await liveAvatars(client, list.map(x => x.id));
   list.forEach(x => { x.live = live[x.id] || ""; });
-  const ch = await channelFor(client, !!force);   // 今すぐ投稿（テスト）は実験チャンネルへ
+  const ch = await channelFor(client, toTest === undefined ? !!force : !!toTest);   // 今すぐ投稿（テスト）は実験チャンネルへ。手動通知は選んだほうへ
   const siteUrl = process.env.SITE_URL || "";
   /* 文字も Bot が出すとき（bot）：1通目に見出し、各人の画像に その人の明細、最後にしめの一言 */
   const vars = p => ({ emoji: emo(p.to) || EMOJI[p.to] || "🎉", fromEmoji: emo(p.from) || EMOJI[p.from] || "",
@@ -185,7 +185,8 @@ function startPromotePoster(client) {
       const doc = await fsGet("lboard_index/promote");
       if (!doc) return;
       const mode = ["both", "bot", "text"].indexOf(doc.imageMode) >= 0 ? doc.imageMode : "bot";   // 既定：文字＋画像を1人ずつ
-      const runs = Object.entries(doc.runs || {}).filter(([, r]) => r && r.at).sort((a, b) => a[1].at - b[1].at);
+      const all = Object.entries(doc.runs || {}).filter(([, r]) => r && r.at).sort((a, b) => a[1].at - b[1].at);
+      const runs = all.filter(([, r]) => !r.manual);   // 23:45の集計で上がった人（Worker が書いたもの）
       // 管理画面の「画像を今すぐ投稿」：いちばん新しい記録を出し直す（テスト用。一時停止は無視）
       if (doc.imgRequestAt && doc.imgRequestAt > (doc.imgHandledAt || 0)) {
         let res;
@@ -205,10 +206,19 @@ function startPromotePoster(client) {
         await fsSet("lboard_index/promote", [[["imgHandledAt"], Date.now()], [["imgLastResult"], (doc.imgRequestDummy ? "ダミーで投稿（実験チャンネル） → " : "今すぐ投稿（実験チャンネル） → ") + res]]);
         console.log("[promote] 今すぐ投稿: " + res);
       }
-      if (mode === "text") return;
       const now = Date.now();
+      /* ★ 手動通知（管理コンソール →「自動投稿」→「🎊 ランクアップを手動で通知」）
+         決めた時刻（at）になったら、画像の出し方の設定に関係なく「文字＋画像」で投稿する。一時停止や自動投稿のオフも見ない */
+      for (const [key, r] of all.filter(([, r]) => r.manual)) {
+        if (r.botAt || r.canceled || r.at > now || now - r.at > LATE_MS) continue;
+        let res;
+        try { res = await postRun(client, r, true, true, !!r.test); } catch (e) { res = "失敗：" + e.message; }
+        await fsSet("lboard_index/promote", [[["runs", key, "botAt"], Date.now()], [["runs", key, "result"], res], [["imgLastResult"], "手動通知 → " + res]]);
+        console.log("[promote] 手動通知 " + key + ": " + res);
+      }
+      if (mode === "text") return;
       for (const [key, r] of runs) {
-        if (r.botAt || now - r.at > LATE_MS) continue;
+        if (r.botAt || r.at > now || now - r.at > LATE_MS) continue;
         let res;
         try { res = await postRun(client, r, mode === "bot", false); } catch (e) { res = "失敗：" + e.message; }
         await fsSet("lboard_index/promote", [[["runs", key, "botAt"], Date.now()], [["imgLastResult"], (r.day || "") + " → " + res]]);
