@@ -263,6 +263,9 @@ function startStampPoster(client) {
         console.log("[stamp] テスト投稿: " + res);
       }
       if (cfg.post && cfg.post.enabled === false) return;
+      // 自動投稿のスイッチ（管理画面「メッセージ」→「🔔 自動投稿のオン・オフ」。保存が無ければオフ）。テスト投稿は上で出る
+      const ap = (await fsGet("lboard_index/autopost")) || {};
+      if (ap.stamp !== true) return;
       const rec = await fsGet("lboard_index/stamps");
       const now = Date.now();
       const fullOn = !cfg.post || cfg.post.fullEnabled !== false;

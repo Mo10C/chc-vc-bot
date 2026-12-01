@@ -369,8 +369,12 @@ async function postDay(client, day, opts) {
   const ch = await channelFor(client, !!opts.force);   // 今すぐ投稿（テスト）は実験チャンネルへ
   const tierEmoji = t => ((((icons || {}).tiers || {})[t] || {}).emoji || "");
   const sent = [];
+  // 自動投稿のスイッチ（管理画面「メッセージ」→「🔔 自動投稿のオン・オフ」）。今すぐ投稿（force）は関係なく出す
+  const ap = opts.force ? null : ((await fsGet("lboard_index/autopost")) || {});
+  const apOn = k => !ap || (typeof ap[k] === "boolean" ? ap[k] : k === "daily");   // 保存が無ければ「今日の急上昇」だけ
   for (const kind of ["total", "daily"]) {
     if (!c[kind]) continue;
+    if (!apOn(kind)) { sent.push(kind + ":自動投稿オフ"); continue; }
     const key = kind === "total" ? "risingTotal" : "risingDaily";
     const tpl = Object.assign({}, DEFAULT_MSG[key], (msgs || {})[key] || {});
     if (!opts.force && tpl.pause && day <= tpl.pause) { sent.push(kind + ":一時停止中"); continue; }
