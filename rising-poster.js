@@ -589,7 +589,61 @@ const ReviewBot = (() => {
   }
   const iconUrl = p => p ? (/^https?:/.test(p) ? p : CD + "game/" + p) : "";
 
-  return { MAX_KEEP, CD, QG, KINDS, docOf, sumDoc, qg, mainTrait, compact, parseMatches, keepIds, keysOf, aggregate, idsOf, dictFrom, iconUrl };
+
+  /* ---- 構成（盤面）：8割のコマが同じなら同じ構成 ----
+     review_b<セット> … みんなの盤面 { users: { <uid>: "<JSON { p: 'TFT19_', b: [[キュー, 順位, 'Jinx,Vi,…'], …] }>" } }
+     review_comps    … 構成の名前（だれかが付けると全員に出る） { c: { <構成ID>: { u: [ユニットID…], n: 名前, by, byName, at } } } */
+  const VER = 2;                      // 保存の形の版（上がったら、新しい試合が無くても集計を書き直す）
+  const KEEP_BOARDS = 150;            // 1人・1セットあたり、新しい順にこの数だけ
+  const GCODE = { rank: "r", normal: "n", hyper: "h", du: "d", other: "o" };
+  const GNAME = { r: "rank", n: "normal", h: "hyper", d: "du", o: "other" };
+  const boardDoc = set => "review_b" + set;
+  // 盤面のユニット（同じユニットは1つ・召喚物などは除く・並べ替え済み）
+  const unitSet = p => Array.from(new Set(((p && p.un) || []).map(u => u[0]).filter(id => id && !/summon|dummy|golem|spawn/i.test(id)))).sort();
+  function boardsOf(list) {
+    const bySet = {};
+    list.forEach(m => { if (m.set != null && m.me) (bySet[m.set] = bySet[m.set] || []).push(m); });
+    const out = {};
+    Object.entries(bySet).forEach(([set, ms]) => {
+      ms = ms.slice().sort((a, b) => b.ts - a.ts).slice(0, KEEP_BOARDS);
+      const cnt = {};
+      ms.forEach(m => unitSet(m.me).forEach(id => { const k = (id.match(/^TFT\d+_/) || [""])[0]; cnt[k] = (cnt[k] || 0) + 1; }));
+      const p = Object.keys(cnt).sort((a, b) => cnt[b] - cnt[a])[0] || "";
+      out[set] = JSON.stringify({ p, b: ms.map(m => [GCODE[qg(m)] || "o", m.me.pl | 0,
+        unitSet(m.me).map(id => (p && id.indexOf(p) === 0) ? id.slice(p.length) : "~" + id).join(",")]) });
+    });
+    return out;
+  }
+  function parseBoards(str) {
+    try {
+      const j = typeof str === "string" ? JSON.parse(str) : str, p = j.p || "";
+      return (j.b || []).map(x => ({ g: GNAME[x[0]] || "other", pl: x[1] | 0,
+        u: String(x[2] || "").split(",").filter(Boolean).map(s => s[0] === "~" ? s.slice(1) : p + s).sort() }));
+    } catch (e) { return []; }
+  }
+  const boardSim = (a, b) => { const B = new Set(b); let s = 0; a.forEach(x => { if (B.has(x)) s++; }); return s / Math.max(a.length, b.length, 1); };
+  const compId = u => { let h = 0x811c9dc5; const s = u.join(","); for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } return "c" + h.toString(36); };
+  /* 盤面をまとめる。boards = [{ u: [ユニットID…] }]、named = [{ id, u, n }]（名前のある構成が先に候補になる）
+     いちばん多い盤面から順に、8割以上同じ構成があればそこへ、なければ新しい構成にする。戻り値 { comps, assign（boards と同じ順） } */
+  function clusterBoards(boards, named) {
+    const comps = (named || []).filter(c => c && c.n && Array.isArray(c.u) && c.u.length).map(c => ({ id: c.id, u: c.u.slice().sort(), n: c.n, named: true }));
+    const key = b => b.u.join(","), freq = {};
+    boards.forEach(b => { freq[key(b)] = (freq[key(b)] || 0) + 1; });
+    const order = boards.map((b, i) => i).sort((i, j) => (freq[key(boards[j])] - freq[key(boards[i])]) || (boards[j].u.length - boards[i].u.length) || (key(boards[i]) < key(boards[j]) ? -1 : 1));
+    const assign = new Array(boards.length).fill(null);
+    order.forEach(i => {
+      const u = boards[i].u;
+      if (u.length < 3) return;
+      let best = null, bs = 0;
+      comps.forEach(c => { const s = boardSim(u, c.u); if (s > bs || (s === bs && best && c.named && !best.named)) { bs = s; best = c; } });
+      if (best && bs >= 0.8) assign[i] = best;
+      else { const c = { id: compId(u), u: u.slice(), n: "", named: false }; comps.push(c); assign[i] = c; }
+    });
+    return { comps, assign };
+  }
+
+  return { MAX_KEEP, CD, QG, KINDS, docOf, sumDoc, qg, mainTrait, compact, parseMatches, keepIds, keysOf, aggregate, idsOf, dictFrom, iconUrl,
+    VER, boardDoc, unitSet, boardsOf, parseBoards, boardSim, compId, clusterBoards };
   })();
 
 
@@ -708,13 +762,14 @@ async function collectOne(uid, m) {
     try { const raw = await api("/match", { matchId: id }); addLobbyIds(raw); const c = R.compact(raw, m.puuid); if (c && c.id) add.push(c); }
     catch (e) { console.warn("[review] " + uid + " " + id + " " + e.message); }
   }
-  if (!add.length && list.length) return { added: 0, list };
+  // 新しい試合が無くても、保存の形が古ければ（盤面の集計が無いなど）書き直す
+  if (!add.length && list.length && cur && cur.v === R.VER) return { added: 0, list };
 
   const all = list.concat(add);
   const keep = new Set(R.keepIds(all));
   const kept = all.filter(x => keep.has(x.id)).sort((a, b) => b.ts - a.ts);
   const now = Date.now();
-  const base = [[["uid"], uid], [["name"], m.name || ""], [["riotId"], m.riotId || ""], [["puuid"], m.puuid], [["at"], now], [["lastTs"], kept.length ? kept[0].ts : 0]];
+  const base = [[["uid"], uid], [["name"], m.name || ""], [["riotId"], m.riotId || ""], [["puuid"], m.puuid], [["at"], now], [["lastTs"], kept.length ? kept[0].ts : 0], [["v"], R.VER]];
   if (kept.length < all.length || !cur) {
     const mm = {}; kept.forEach(x => { mm[x.id] = JSON.stringify(x); });
     await fsSet(doc, base.concat([[["m"], mm]]));
@@ -723,6 +778,8 @@ async function collectOne(uid, m) {
   }
   const agg = R.aggregate(kept);
   for (const set of Object.keys(agg)) await fsSet(R.sumDoc(set), [[["users", uid], JSON.stringify(agg[set])], [["at"], now]]);
+  const bd = R.boardsOf(kept);
+  for (const set of Object.keys(bd)) await fsSet(R.boardDoc(set), [[["users", uid], bd[set]], [["at"], now]]);
   await fsSet("review_idx", [[["users", uid], { name: m.name || "", riotId: m.riotId || "", n: kept.length, at: now, lastTs: kept.length ? kept[0].ts : 0 }], [["at"], now]]
     .concat(Object.keys(agg).map(k => [["sets", k], true])));
   return { added: add.length, list: kept };
