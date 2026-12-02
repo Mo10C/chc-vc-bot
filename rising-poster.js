@@ -572,7 +572,7 @@ const ReviewBot = (() => {
      例 TFT19_DA_KSante19 → ksante ／ TFT16_KSante → ksante ／ TFT_Item_InfinityEdge → infinityedge
      （試合データの id と、日本語データの id の書き方がちがうことがあるため） */
   const looseId = id => String(id || "").toLowerCase().replace(/^tft\d*_?/, "").replace(/^set\d+_?/, "")
-    .replace(/^(augment|item|trait|champion)_/, "").replace(/^[a-z]{1,3}_(?=[a-z])/, "").replace(/\d+$/, "").replace(/[^a-z0-9]/g, "");
+    .replace(/^(augment|item|trait|champion)_/, "").replace(/^[a-z]{1,3}_/, "").replace(/^\d+/, "").replace(/\d+$/, "").replace(/[^a-z0-9]/g, "");
   const setNo = id => { const m = String(id || "").match(/^tft(\d+)/i) || String(id || "").match(/(\d+)$/); return m ? m[1] : ""; };
   /* base … アイコンの置き場所（省略＝latest。PBE のデータを使うときは "https://raw.communitydragon.org/pbe/"）
      戻り値 { <id>: [名前, アイコン, コスト, ゆるい一致なら 1] }
@@ -606,7 +606,8 @@ const ReviewBot = (() => {
     ids.forEach(id => {
       if (all[id]) { d[id] = all[id]; return; }
       const k = looseId(id), hit = k && loose[k];
-      if (hit) d[id] = [all[hit][0], "", all[hit][2], 1];
+      // ★ 別のセットのものでは代わりにしない（同じチャンピオンでもセットごとに名前や絵がちがう：ガリオ→マイティーロボ など）
+      if (hit && setNo(hit) && setNo(hit) === setNo(id)) d[id] = [all[hit][0], "", all[hit][2], 1];
     });
     return d;
   }
@@ -665,7 +666,7 @@ const ReviewBot = (() => {
     return { comps, assign };
   }
 
-  return { MAX_KEEP, CD, QG, KINDS, docOf, sumDoc, qg, mainTrait, compact, parseMatches, keepIds, keysOf, aggregate, idsOf, dictFrom, iconUrl,
+  return { looseId, MAX_KEEP, CD, QG, KINDS, docOf, sumDoc, qg, mainTrait, compact, parseMatches, keepIds, keysOf, aggregate, idsOf, dictFrom, iconUrl,
     VER, boardDoc, unitSet, boardsOf, parseBoards, boardSim, compId, clusterBoards };
   })();
 
@@ -813,7 +814,7 @@ async function collectOne(uid, m) {
    ・id がぴったり一致したものだけアイコンを付ける（別のセットの絵が混ざってバラバラにならないように）
    ・ぴったり一致しなかったもの（名前だけ）は、毎回もう一度探す（あとでデータが入れば、アイコン付きに直る）
    ・DICT_V が上がったら、いま入っているぶんも全部作り直す */
-const DICT_V = 2;
+const DICT_V = 3;
 const cdCache = {};
 async function cdJson(ch) {
   const c = cdCache[ch];
@@ -824,13 +825,26 @@ async function cdJson(ch) {
   cdCache[ch] = { at: Date.now(), j };
   return j;
 }
+/* TFT の日本語データにまだ無いチャンピオン（新しいセット）は、LoL の公式データ（Data Dragon・日本語）の
+   チャンピオン名と顔アイコンを使う。どのセットでも同じ名前・同じ絵なので、バラバラにならない */
+let lolCache = null;
+async function lolChamps() {
+  if (lolCache && Date.now() - lolCache.at < 12 * 3600 * 1000) return lolCache.map;
+  const vs = await (await fetch("https://ddragon.leagueoflegends.com/api/versions.json")).json();
+  const v = vs[0], base = "https://ddragon.leagueoflegends.com/cdn/" + v;
+  const j = await (await fetch(base + "/data/ja_JP/champion.json")).json();
+  const map = {};
+  Object.values(j.data || {}).forEach(c => { map[R.looseId(c.id)] = [c.name, base + "/img/champion/" + ((c.image && c.image.full) || c.id + ".png"), 0, 2]; });
+  lolCache = { at: Date.now(), map };
+  return map;
+}
 async function updateDict(idSet) {
   const cur = await fsGet("review_dict");
   let d = {};
   try { d = cur && cur.d ? JSON.parse(cur.d) : {}; } catch (e) { d = {}; }
   const rebuild = !cur || cur.v !== DICT_V;
   if (rebuild) { Object.keys(d).forEach(k => idSet.add(k)); d = {}; }
-  const missing = new Set([...idSet].filter(id => !d[id] || d[id][3] === 1));
+  const missing = new Set([...idSet].filter(id => !d[id] || d[id][3] === 1 || d[id][3] === 2));
   if (!missing.size) return 0;
   const found = {};
   for (const ch of ["latest", "pbe"]) {
@@ -841,8 +855,16 @@ async function updateDict(idSet) {
     const add = R.dictFrom(j, need, ch === "latest" ? "" : "https://raw.communitydragon.org/" + ch + "/");
     Object.entries(add).forEach(([id, v]) => { if (!found[id] || (found[id][3] === 1 && v[3] !== 1)) found[id] = v; });
   }
+  // まだ見つからないチャンピオン → LoL のチャンピオン名と顔アイコン
+  const rest = [...missing].filter(id => !found[id] || found[id][3] === 1);
+  if (rest.length) {
+    try {
+      const lol = await lolChamps();
+      rest.forEach(id => { const v = lol[R.looseId(id)]; if (v) found[id] = v.slice(); });
+    } catch (e) { console.warn("[review] Data Dragon " + e.message); }
+  }
   let n = 0;
-  Object.entries(found).forEach(([id, v]) => { const o = d[id]; if (!o || o[3] === 1) { if (!o || o[3] !== v[3] || o[0] !== v[0]) n++; d[id] = v; } });
+  Object.entries(found).forEach(([id, v]) => { const o = d[id]; if (!o || o[3] === 1 || o[3] === 2) { if (!o || o[3] !== v[3] || o[0] !== v[0] || o[1] !== v[1]) n++; d[id] = v; } });
   if (!n && !rebuild) return 0;
   await fsSet("review_dict", [[["d"], JSON.stringify(d)], [["at"], Date.now()], [["v"], DICT_V]]);
   return n;
