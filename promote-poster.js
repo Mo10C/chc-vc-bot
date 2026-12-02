@@ -119,8 +119,10 @@ async function renderRankUp(p, icons, siteUrl, day) {
   const box = { x: X, y: 330, w: W - X - 60, h: 150 };
   rr(g, box.x, box.y, box.w, box.h, 26); g.fillStyle = "rgba(255,255,255,.10)"; g.fill();
   g.lineWidth = 2; g.strokeStyle = "rgba(255,255,255,.25)"; g.stroke();
-  const fromIm = await rankImg(p.fromTier, icons, siteUrl, cache);
+  const fromIm = p.fromTier && p.fromTier !== "UNRANKED" ? await rankImg(p.fromTier, icons, siteUrl, cache) : null;
   let tx = box.x + 26;
+  // 新しいシーズンで最初にランクが付いた人：紋章の代わりに「UNRANKED」と書く
+  if (!fromIm && p.fromTier) { g.fillStyle = "rgba(255,255,255,.7)"; g.font = "700 26px SG"; g.fillText(p.fromTier, tx, box.y + 88); tx += g.measureText(p.fromTier).width + 22; }
   if (fromIm) { const ih = 70, iw = Math.min(ih * 1.6, fromIm.width * ih / fromIm.height); g.save(); g.globalAlpha = 0.6; g.drawImage(fromIm, tx, box.y + 22, iw, ih); g.restore();
     g.fillStyle = "rgba(255,255,255,.7)"; g.font = "700 20px SG"; g.textAlign = "center"; g.fillText(p.fromTier, tx + iw / 2, box.y + 122); g.textAlign = "left"; tx += iw + 22; }
   g.fillStyle = "#FFD25A"; g.font = "700 56px SG"; g.fillText("→", tx, box.y + 92); tx += 76;
@@ -162,7 +164,7 @@ async function postRun(client, run, withText, force, toTest) {
   const siteUrl = process.env.SITE_URL || "";
   /* 文字も Bot が出すとき（bot）：1通目に見出し、各人の画像に その人の明細、最後にしめの一言 */
   const vars = p => ({ emoji: emo(p.to) || EMOJI[p.to] || "🎉", fromEmoji: emo(p.from) || EMOJI[p.from] || "",
-    name: p.name, from: p.from, to: p.to, division: p.division || "", lp: p.lp | 0,
+    name: p.name, from: p.from === "UNRANKED" ? "アンランク" : p.from, to: p.to, division: p.division || "", lp: p.lp | 0,
     rankLabel: (emo(p.to) ? emo(p.to) + " " : "") + rankLabel({ tier: p.to, division: p.division, lp: p.lp }) });
   const head = withText ? fill(tpl.head, { count: sorted.length }).trim() : "";
   const foot = withText ? fill(tpl.foot, { count: sorted.length }).trim() : "";
