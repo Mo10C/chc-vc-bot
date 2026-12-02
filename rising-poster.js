@@ -574,9 +574,13 @@ const ReviewBot = (() => {
   const looseId = id => String(id || "").toLowerCase().replace(/^tft\d*_?/, "").replace(/^set\d+_?/, "")
     .replace(/^(augment|item|trait|champion)_/, "").replace(/^[a-z]{1,3}_(?=[a-z])/, "").replace(/\d+$/, "").replace(/[^a-z0-9]/g, "");
   const setNo = id => { const m = String(id || "").match(/^tft(\d+)/i) || String(id || "").match(/(\d+)$/); return m ? m[1] : ""; };
-  function dictFrom(j, ids) {
+  /* base … アイコンの置き場所（省略＝latest。PBE のデータを使うときは "https://raw.communitydragon.org/pbe/"）
+     戻り値 { <id>: [名前, アイコン, コスト, ゆるい一致なら 1] }
+     ★ id がぴったり一致しないとき（別のセットの同じ名前のチャンピオンで代わりにしたとき）は、
+        セットごとに絵がちがってバラバラになるので、アイコンは付けずに名前だけにする */
+  function dictFrom(j, ids, base) {
     const all = {}, loose = {};
-    const icon = p => p ? String(p).toLowerCase().replace(/\.(tex|dds)$/, ".png") : "";
+    const icon = p => p ? (base ? base + "game/" : "") + String(p).toLowerCase().replace(/\.(tex|dds)$/, ".png") : "";
     const put = (id, name, ic, cost) => {
       if (!id || !name) return;
       const old = all[id];
@@ -602,7 +606,7 @@ const ReviewBot = (() => {
     ids.forEach(id => {
       if (all[id]) { d[id] = all[id]; return; }
       const k = looseId(id), hit = k && loose[k];
-      if (hit) d[id] = all[hit];
+      if (hit) d[id] = [all[hit][0], "", all[hit][2], 1];
     });
     return d;
   }
@@ -805,22 +809,43 @@ async function collectOne(uid, m) {
 }
 
 /* ---------------- 日本語名・アイコン ---------------- */
-let cdCache = null, cdAt = 0;
+/* 日本語名・アイコンの元：CommunityDragon の latest（いまの本番）→ 無ければ pbe（新しいセットはこちらに先に入る）
+   ・id がぴったり一致したものだけアイコンを付ける（別のセットの絵が混ざってバラバラにならないように）
+   ・ぴったり一致しなかったもの（名前だけ）は、毎回もう一度探す（あとでデータが入れば、アイコン付きに直る）
+   ・DICT_V が上がったら、いま入っているぶんも全部作り直す */
+const DICT_V = 2;
+const cdCache = {};
+async function cdJson(ch) {
+  const c = cdCache[ch];
+  if (c && Date.now() - c.at < 12 * 3600 * 1000) return c.j;
+  const r = await fetch("https://raw.communitydragon.org/" + ch + "/cdragon/tft/ja_jp.json");
+  if (!r.ok) throw new Error("CommunityDragon(" + ch + ") " + r.status);
+  const j = await r.json();
+  cdCache[ch] = { at: Date.now(), j };
+  return j;
+}
 async function updateDict(idSet) {
   const cur = await fsGet("review_dict");
   let d = {};
   try { d = cur && cur.d ? JSON.parse(cur.d) : {}; } catch (e) { d = {}; }
-  const missing = new Set([...idSet].filter(id => !d[id]));
+  const rebuild = !cur || cur.v !== DICT_V;
+  if (rebuild) { Object.keys(d).forEach(k => idSet.add(k)); d = {}; }
+  const missing = new Set([...idSet].filter(id => !d[id] || d[id][3] === 1));
   if (!missing.size) return 0;
-  if (!cdCache || Date.now() - cdAt > 12 * 3600 * 1000) {
-    const r = await fetch(R.CD + "cdragon/tft/ja_jp.json");
-    if (!r.ok) throw new Error("CommunityDragon " + r.status);
-    cdCache = await r.json(); cdAt = Date.now();
+  const found = {};
+  for (const ch of ["latest", "pbe"]) {
+    const need = new Set([...missing].filter(id => !found[id] || found[id][3] === 1));
+    if (!need.size) break;
+    let j;
+    try { j = await cdJson(ch); } catch (e) { console.warn("[review] " + e.message); continue; }
+    const add = R.dictFrom(j, need, ch === "latest" ? "" : "https://raw.communitydragon.org/" + ch + "/");
+    Object.entries(add).forEach(([id, v]) => { if (!found[id] || (found[id][3] === 1 && v[3] !== 1)) found[id] = v; });
   }
-  const add = R.dictFrom(cdCache, missing);
-  Object.assign(d, add);
-  await fsSet("review_dict", [[["d"], JSON.stringify(d)], [["at"], Date.now()]]);
-  return Object.keys(add).length;
+  let n = 0;
+  Object.entries(found).forEach(([id, v]) => { const o = d[id]; if (!o || o[3] === 1) { if (!o || o[3] !== v[3] || o[0] !== v[0]) n++; d[id] = v; } });
+  if (!n && !rebuild) return 0;
+  await fsSet("review_dict", [[["d"], JSON.stringify(d)], [["at"], Date.now()], [["v"], DICT_V]]);
+  return n;
 }
 
 /* ---------------- 全員ぶん ---------------- */
