@@ -861,6 +861,86 @@ async function collectOne(uid, m, opt) {
   return { added: add.length, list: kept };
 }
 
+/* ---------------- プロ：全試合 ---------------- */
+/* プロは「全部の試合」を残す（メンバーのような 400試合の上限なし）。
+   1ドキュメント1MBまでなので、半月ごとに分けて保存する：
+     review_<key>            … 名前など ＋ chunks: { "2026-12a": 試合数, ... }
+     review_<key>__2026-12a  … その半月の試合 { m: { <matchId>: JSON } }
+   古い試合は1回に PRO_BACK 試合ずつさかのぼって取り込む（Riot の回数制限のため。1時間ごとに続きから） */
+const PRO_BACK = Math.max(0, Math.min(2000, parseInt(process.env.REVIEW_PRO_BACKFILL || "200", 10) || 0));
+const chunkOf = ts => { const d = new Date((ts || 0) + JST); return d.toISOString().slice(0, 7) + (d.getUTCDate() >= 16 ? "b" : "a"); };
+const nearLp = () => new Date(Date.now() + JST).toISOString().slice(11, 16) >= "23:38";   // LP の一斉集計の前は止める
+async function proLoad(uid) {
+  const doc = R.docOf(uid), cur = await fsGet(doc);
+  let list = R.parseMatches(cur && cur.m);
+  const old = list.length;   // 前の形（本体の m にまとめて入っていた）
+  for (const k of Object.keys((cur && cur.chunks) || {})) {
+    const c = await fsGet(doc + "__" + k);
+    list = list.concat(R.parseMatches(c && c.m));
+  }
+  const seen = new Set();
+  list = list.filter(x => x && x.id && !seen.has(x.id) && seen.add(x.id)).sort((a, b) => b.ts - a.ts);
+  return { cur, list, old };
+}
+async function collectPro(uid, m, opt) {
+  const doc = R.docOf(uid), st = opt.st || {};
+  const { cur, list, old } = await proLoad(uid);
+  const have = new Set(list.map(x => x.id));
+  // ① 前回より後の新しい試合
+  let fresh = [];
+  if (list.length) {
+    const startTime = Math.floor(list[0].ts / 1000) - 60;
+    for (let start = 0; start < 1000; start += 200) {
+      const got = await api("/matches", { puuid: m.puuid, count: 200, start, startTime }, opt.region);
+      if (!Array.isArray(got)) break;
+      fresh = fresh.concat(got);
+      if (got.length < 200) break;
+    }
+  }
+  const todo = fresh.filter(x => !have.has(x));
+  // ② まだ取っていない古い試合（さかのぼる）。back＝試合リストの何件目まで見たか（新しい試合が増えたぶん、うしろにずれる）
+  let back = Math.max(0, (st.back || 0) + (list.length ? todo.length : 0) - 5), full = !!st.full;
+  const backIds = [];
+  if (!full && PRO_BACK > 0) {
+    let start = back;
+    while (backIds.length < PRO_BACK) {
+      const got = await api("/matches", { puuid: m.puuid, count: 200, start }, opt.region);
+      if (!Array.isArray(got)) break;
+      let i = 0;
+      for (; i < got.length && backIds.length < PRO_BACK; i++) if (!have.has(got[i]) && !todo.includes(got[i])) backIds.push(got[i]);
+      start += i;
+      if (i === got.length && got.length < 200) { full = true; break; }   // いちばん古い試合まで見た
+      if (i < got.length) break;
+    }
+    back = start;
+  }
+  // ③ 試合の中身を読む（LP の一斉集計の前になったら、残りは次の回に）
+  const add = [];
+  let stopped = false;
+  for (const id of todo.concat(backIds)) {
+    if (nearLp()) { stopped = true; break; }
+    try { const raw = await api("/match", { matchId: id }, R.regionOfMatch(id)); addLobbyIds(raw); const c = R.compact(raw, m.puuid); if (c && c.id) add.push(c); }
+    catch (e) { console.warn("[review] " + uid + " " + id + " " + e.message); }
+  }
+  if (stopped) { full = false; back = st.back || 0; }   // 途中で止めたら、さかのぼりは同じところからやり直す（取れた試合は残る）
+  // ④ 保存：半月ごとのドキュメントに足す
+  const now = Date.now();
+  const mig = old ? list.filter(x => x) : [];   // 前の形から移すぶん
+  const put = add.concat(mig), by = {};
+  put.forEach(x => { (by[chunkOf(x.ts)] = by[chunkOf(x.ts)] || []).push(x); });
+  for (const k of Object.keys(by)) {
+    for (let i = 0; i < by[k].length; i += 80)   // 1回に送る数を小さく（URL が長くなりすぎないように）
+      await fsSet(doc + "__" + k, [[["uid"], uid], [["at"], now]].concat(by[k].slice(i, i + 80).map(x => [["m", x.id], JSON.stringify(x)])));
+  }
+  const all = list.concat(add.filter(x => !have.has(x.id))).sort((a, b) => b.ts - a.ts);
+  const counts = {}; all.forEach(x => { const k = chunkOf(x.ts); counts[k] = (counts[k] || 0) + 1; });
+  const base = [[["uid"], uid], [["name"], m.name || ""], [["riotId"], m.riotId || ""], [["puuid"], m.puuid], [["at"], now],
+    [["lastTs"], all.length ? all[0].ts : 0], [["v"], R.VER], [["chunks"], counts]];
+  if (old) base.push([["m"], {}]);   // 前の形の m は空にする（半月ごとのほうへ移した）
+  if (add.length || old || !cur || cur.v !== R.VER || JSON.stringify(cur.chunks || {}) !== JSON.stringify(counts)) await fsSet(doc, base);
+  return { added: add.length, list: all, back, full };
+}
+
 /* ---------------- 日本語名・アイコン ---------------- */
 /* 日本語名・アイコンの元：CommunityDragon の latest（いまの本番）→ 無ければ pbe（新しいセットはこちらに先に入る）
    ・id がぴったり一致したものだけアイコンを付ける（別のセットの絵が混ざってバラバラにならないように）
@@ -969,10 +1049,12 @@ async function collectPros(ids, only) {
         if (!a || !a.puuid) throw new Error("Riot ID が見つかりません");
         puuid = a.puuid;
       }
-      const r = await collectOne(p.key, { name: p.name, riotId: p.riotId, puuid }, { region: R.regionOfServer(p.server), pro: true });
+      // Riot ID を変えたら（別の人かも）、さかのぼりは最初から
+      const st2 = st.rid === p.riotId ? st : {};
+      const r = await collectPro(p.key, { name: p.name, riotId: p.riotId, puuid }, { region: R.regionOfServer(p.server), st: st2 });
       out.ok++; out.added += r.added;
       R.idsOf(r.list).forEach(x => ids.add(x));
-      await fsSet("review_pros", [[["st", p.key], { at: Date.now(), n: r.list.length, puuid, rid: p.riotId, err: "", sum: R.quickSum(r.list) }]]);
+      await fsSet("review_pros", [[["st", p.key], { at: Date.now(), n: r.list.length, puuid, rid: p.riotId, err: "", sum: R.quickSum(r.list), back: r.back, full: r.full }]]);
     } catch (e) {
       out.ng++;
       console.warn("[review] プロ " + p.riotId + " の取り込みに失敗: " + e.message);
