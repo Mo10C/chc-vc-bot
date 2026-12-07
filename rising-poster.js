@@ -866,7 +866,7 @@ async function collectOne(uid, m, opt) {
    ・id がぴったり一致したものだけアイコンを付ける（別のセットの絵が混ざってバラバラにならないように）
    ・ぴったり一致しなかったもの（名前だけ）は、毎回もう一度探す（あとでデータが入れば、アイコン付きに直る）
    ・DICT_V が上がったら、いま入っているぶんも全部作り直す */
-const DICT_V = 3;
+const DICT_V = 4;
 const cdCache = {};
 async function cdJson(ch) {
   const c = cdCache[ch];
@@ -890,6 +890,31 @@ async function lolChamps() {
   lolCache = { at: Date.now(), map };
   return map;
 }
+/* ★ いちばん先に使う：Riot 公式の Data Dragon の TFT データ（日本語）。
+   ID がそのまま入っている（DA_19_Ahri・DA_Ashe19 など）ので、名前・アイコン・コストがぴったり合う。
+   チャンピオン・特性・アイテム・オーグメントの4つ。新しいセットも出たその日から入る */
+let tftDDCache = null;
+async function tftDD() {
+  if (tftDDCache && Date.now() - tftDDCache.at < 6 * 3600 * 1000) return tftDDCache.map;
+  const vs = await (await fetch("https://ddragon.leagueoflegends.com/api/versions.json")).json();
+  const base = "https://ddragon.leagueoflegends.com/cdn/" + vs[0];
+  const map = {};
+  for (const f of ["tft-champion", "tft-trait", "tft-item", "tft-augments"]) {
+    try {
+      const r = await fetch(base + "/data/ja_JP/" + f + ".json");
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const j = await r.json();
+      Object.entries(j.data || {}).forEach(([k, x]) => {
+        if (!x || !x.name) return;
+        const im = x.image || {}, file = (f === "tft-champion" && im.icon) || im.full;   // チャンピオンは正方形の顔アイコン
+        const v = [String(x.name), file ? base + "/img/" + (im.group || f) + "/" + file : "", f === "tft-champion" ? (x.tier || 0) : 0];
+        map[x.id || k] = v; if (k !== (x.id || k)) map[k] = v;
+      });
+    } catch (e) { console.warn("[review] Data Dragon " + f + " " + e.message); }
+  }
+  if (Object.keys(map).length) tftDDCache = { at: Date.now(), map };
+  return map;
+}
 async function updateDict(idSet) {
   const cur = await fsGet("review_dict");
   let d = {};
@@ -899,6 +924,10 @@ async function updateDict(idSet) {
   const missing = new Set([...idSet].filter(id => !d[id] || d[id][3] === 1 || d[id][3] === 2));
   if (!missing.size) return 0;
   const found = {};
+  try {
+    const dd = await tftDD();
+    missing.forEach(id => { if (dd[id]) found[id] = dd[id].slice(); });
+  } catch (e) { console.warn("[review] Data Dragon(TFT) " + e.message); }
   for (const ch of ["latest", "pbe"]) {
     const need = new Set([...missing].filter(id => !found[id] || found[id][3] === 1));
     if (!need.size) break;
