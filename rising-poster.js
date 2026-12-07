@@ -399,6 +399,20 @@ async function postDay(client, day, opts) {
   return sent;
 }
 
+/* ---------------- プロだけ（管理者の「プロの試合を今すぐ取り込む」） ---------------- */
+async function collectProsNow(only) {
+  const ids = new Set();
+  lobbyIds.clear();
+  const pro = await collectPros(ids, only);
+  lobbyIds.forEach(x => ids.add(x));
+  let dictN = 0, dictErr = "";
+  try { dictN = await updateDict(ids); } catch (e) { dictErr = e.message; }
+  const res = "プロの今すぐ取り込み：" + pro.ok + "人・新しい試合 " + pro.added + "件" + (pro.ng ? "・失敗 " + pro.ng + "人" : "") +
+    (dictN ? "・日本語名 +" + dictN : "") + (dictErr ? "・日本語名の更新に失敗（" + dictErr + "）" : "");
+  console.log("[review] " + res);
+  return res;
+}
+
 /* ---------------- 起動 ---------------- */
 function startRisingPoster(client) {
   if (!Canvas) console.warn("[rising] @napi-rs/canvas が無いので、急上昇の画像投稿は動きません");
@@ -453,6 +467,7 @@ function startRisingPoster(client) {
    ・取り込んだあと、日本語名とアイコン（lboard_index/review_dict）に足りないものがあれば
      CommunityDragon の日本語データから足します
    ・review.html の管理者ボタン「全員ぶん今すぐ取り込む」（lboard_index/review_cfg.requestAt）でもすぐ動きます
+   ・「プロの試合を今すぐ取り込む」（review_cfg.requestProAt・requestProKeys）はプロだけをすぐ取り込みます
 
    保存の形・集計は、サイトの core.js の ReviewCore と同じ（形を変えるときは両方そろえる）。
 
@@ -908,9 +923,10 @@ async function updateDict(idSet) {
 }
 
 /* ---------------- プロ ---------------- */
-async function collectPros(ids) {
+async function collectPros(ids, only) {
   const doc = (await fsGet("review_pros")) || {};
-  const list = Array.isArray(doc.list) ? doc.list.filter(x => x && x.key && x.riotId) : [];
+  const list = (Array.isArray(doc.list) ? doc.list.filter(x => x && x.key && x.riotId) : [])
+    .filter(x => !only || !only.length || only.includes(x.key));   // only … この人だけ（管理者の「今すぐ取り込む」）
   const out = { ok: 0, ng: 0, added: 0 };
   for (const p of list) {
     const st = (doc.st || {})[p.key] || {};
@@ -964,6 +980,20 @@ async function collectAll(reason) {
   return res;
 }
 
+/* ---------------- プロだけ（管理者の「プロの試合を今すぐ取り込む」） ---------------- */
+async function collectProsNow(only) {
+  const ids = new Set();
+  lobbyIds.clear();
+  const pro = await collectPros(ids, only);
+  lobbyIds.forEach(x => ids.add(x));
+  let dictN = 0, dictErr = "";
+  try { dictN = await updateDict(ids); } catch (e) { dictErr = e.message; }
+  const res = "プロの今すぐ取り込み：" + pro.ok + "人・新しい試合 " + pro.added + "件" + (pro.ng ? "・失敗 " + pro.ng + "人" : "") +
+    (dictN ? "・日本語名 +" + dictN : "") + (dictErr ? "・日本語名の更新に失敗（" + dictErr + "）" : "");
+  console.log("[review] " + res);
+  return res;
+}
+
 /* ---------------- 起動 ---------------- */
 function startReviewCollector(client) {
   let busy = false, started = false;
@@ -978,9 +1008,17 @@ function startReviewCollector(client) {
       const lpTime = hm >= "23:40";
       let reason = "";
       if (cfg.requestAt && cfg.requestAt > (cfg.handledAt || 0) && !lpTime) reason = "今すぐ取り込み";
+      else if (cfg.requestProAt && cfg.requestProAt > (cfg.handledProAt || 0) && !lpTime) {
+        // プロだけ（全員ぶんの取り込みにはプロも入っているので、そちらが先なら不要）
+        await fsSet("review_cfg", [[["handledProAt"], Date.now()], [["running"], true]]);
+        let res;
+        try { res = await collectProsNow(Array.isArray(cfg.requestProKeys) ? cfg.requestProKeys : []); } catch (e) { res = "プロの取り込みに失敗：" + e.message; }
+        await fsSet("review_cfg", [[["running"], false], [["lastProAt"], Date.now()], [["lastResult"], res]]);
+        return;
+      }
       else if (!lpTime && Date.now() - (cfg.lastAt || 0) >= EVERY_MS) reason = "定期の取り込み";
       if (!reason) return;
-      await fsSet("review_cfg", [[["handledAt"], Date.now()], [["running"], true]]);
+      await fsSet("review_cfg", [[["handledAt"], Date.now()], [["handledProAt"], Date.now()], [["running"], true]]);
       let res;
       try { res = await collectAll(reason); } catch (e) { res = "失敗：" + e.message; }
       await fsSet("review_cfg", [[["running"], false], [["lastAt"], Date.now()], [["lastResult"], res]]);
