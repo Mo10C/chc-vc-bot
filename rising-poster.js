@@ -666,8 +666,41 @@ const ReviewBot = (() => {
     return { comps, assign };
   }
 
+
+  /* ---- プロの統計（review.html の「🏆 プロの統計」） ----
+     review_pros … { list: [{ key, name, riotId, server }], st: { <key>: { at, n, puuid, rid, err, sum } } }
+     プロの試合は review_<key>（key は p_…）に、メンバーと同じ形で入れる（みんなの統計には混ぜない） */
+  const proKey = rid => "p_" + compId([String(rid || "").trim().toLowerCase()]).slice(1);
+  // 試合ID（JP1_… KR_… NA1_… など）→ Riot の地域
+  const regionOfMatch = id => {
+    const p = String(id || "").split("_")[0].toUpperCase();
+    if (/^(NA1|BR1|LA1|LA2)$/.test(p)) return "americas";
+    if (/^(EUW1|EUN1|TR1|RU|ME1)$/.test(p)) return "europe";
+    if (/^(OC1|PH2|SG2|TH2|TW2|VN2)$/.test(p)) return "sea";
+    return "asia";
+  };
+  const PRO_SERVERS = [["jp", "日本（JP）", "asia"], ["kr", "韓国（KR）", "asia"], ["na", "北米（NA）", "americas"], ["br", "ブラジル（BR）", "americas"],
+    ["lan", "ラテンアメリカ北（LAN）", "americas"], ["las", "ラテンアメリカ南（LAS）", "americas"], ["euw", "西ヨーロッパ（EUW）", "europe"],
+    ["eune", "北・東ヨーロッパ（EUNE）", "europe"], ["tr", "トルコ（TR）", "europe"], ["me", "中東（ME）", "europe"],
+    ["oce", "オセアニア（OCE）", "sea"], ["sea", "東南アジア（SEA）", "sea"], ["tw", "台湾（TW）", "sea"], ["vn", "ベトナム（VN）", "sea"]];
+  const regionOfServer = s => (PRO_SERVERS.find(x => x[0] === s) || PRO_SERVERS[0])[2];
+  // 一覧に出す成績：いちばん新しいセットのランク（ランクが無ければ全部）
+  function quickSum(list) {
+    const sets = Array.from(new Set(list.map(m => m.set))).filter(x => x != null).sort((a, b) => b - a);
+    const st = sets[0];
+    let a = list.filter(m => m.set === st);
+    const r = a.filter(m => qg(m) === "rank");
+    if (r.length) a = r;
+    const n = a.length;
+    if (!n) return null;
+    const pls = a.map(m => m.me.pl | 0);
+    return { set: st, q: r.length ? "rank" : "all", n, avg: pls.reduce((x, y) => x + y, 0) / n,
+      t4: pls.filter(x => x <= 4).length / n, w: pls.filter(x => x === 1).length / n, last: (list[0] && list[0].ts) || 0 };
+  }
+
   return { looseId, MAX_KEEP, CD, QG, KINDS, docOf, sumDoc, qg, mainTrait, compact, parseMatches, keepIds, keysOf, aggregate, idsOf, dictFrom, iconUrl,
-    VER, boardDoc, unitSet, boardsOf, parseBoards, boardSim, compId, clusterBoards };
+    VER, boardDoc, unitSet, boardsOf, parseBoards, boardSim, compId, clusterBoards,
+    proKey, regionOfMatch, PRO_SERVERS, regionOfServer, quickSum };
   })();
 
 
@@ -729,10 +762,10 @@ async function fsSet(doc, pairs) {
 
 /* ---------------- Riot（Worker 経由） ---------------- */
 let lastCall = 0;
-async function api(path, params) {
+async function api(path, params, region) {
   const u = new URL(WORKER + path);
   Object.entries(params).forEach(([k, v]) => u.searchParams.set(k, v));
-  u.searchParams.set("region", REGION);
+  u.searchParams.set("region", region || REGION);
   for (let i = 0; ; i++) {
     const wait = lastCall + GAP_MS - Date.now();
     if (wait > 0) await sleep(wait);
@@ -760,7 +793,10 @@ function addLobbyIds(raw) {
     (p.units || []).forEach(u => { lobbyIds.add(u.character_id); (u.itemNames || []).forEach(x => typeof x === "string" && lobbyIds.add(x)); });
   });
 }
-async function collectOne(uid, m) {
+/* opt.region … 試合リストを聞く地域（海外のプロ用。無ければ RIOT_REGION）
+   opt.pro    … プロ：みんなの統計（集計・盤面・名簿）には入れない */
+async function collectOne(uid, m, opt) {
+  opt = opt || {};
   const doc = R.docOf(uid);
   const cur = await fsGet(doc);
   const list = R.parseMatches(cur && cur.m);
@@ -771,19 +807,19 @@ async function collectOne(uid, m) {
   if (lastTs) {
     const startTime = Math.floor(lastTs / 1000) - 60;
     for (let start = 0; start < 400; start += 100) {
-      const got = await api("/matches", { puuid: m.puuid, count: 100, start, startTime });
+      const got = await api("/matches", { puuid: m.puuid, count: 100, start, startTime }, opt.region);
       if (!Array.isArray(got)) break;
       ids = ids.concat(got);
       if (got.length < 100) break;
     }
   } else {
-    const got = await api("/matches", { puuid: m.puuid, count: FIRST });
+    const got = await api("/matches", { puuid: m.puuid, count: FIRST }, opt.region);
     ids = Array.isArray(got) ? got : [];
   }
   const todo = ids.filter(x => !have.has(x));
   const add = [];
   for (const id of todo) {
-    try { const raw = await api("/match", { matchId: id }); addLobbyIds(raw); const c = R.compact(raw, m.puuid); if (c && c.id) add.push(c); }
+    try { const raw = await api("/match", { matchId: id }, R.regionOfMatch(id)); addLobbyIds(raw); const c = R.compact(raw, m.puuid); if (c && c.id) add.push(c); }
     catch (e) { console.warn("[review] " + uid + " " + id + " " + e.message); }
   }
   // 新しい試合が無くても、保存の形が古ければ（盤面の集計が無いなど）書き直す
@@ -800,6 +836,7 @@ async function collectOne(uid, m) {
   } else {
     await fsSet(doc, base.concat(add.map(x => [["m", x.id], JSON.stringify(x)])));
   }
+  if (opt.pro) return { added: add.length, list: kept };
   const agg = R.aggregate(kept);
   for (const set of Object.keys(agg)) await fsSet(R.sumDoc(set), [[["users", uid], JSON.stringify(agg[set])], [["at"], now]]);
   const bd = R.boardsOf(kept);
@@ -870,6 +907,36 @@ async function updateDict(idSet) {
   return n;
 }
 
+/* ---------------- プロ ---------------- */
+async function collectPros(ids) {
+  const doc = (await fsGet("review_pros")) || {};
+  const list = Array.isArray(doc.list) ? doc.list.filter(x => x && x.key && x.riotId) : [];
+  const out = { ok: 0, ng: 0, added: 0 };
+  for (const p of list) {
+    const st = (doc.st || {})[p.key] || {};
+    try {
+      let puuid = st.puuid;
+      if (!puuid || st.rid !== p.riotId) {   // Riot ID から puuid を調べる（Riot ID を変えたときも）
+        const i = p.riotId.lastIndexOf("#");
+        let a = null;
+        try { a = await api("/account", { gameName: p.riotId.slice(0, i), tagLine: p.riotId.slice(i + 1) }, "asia"); }
+        catch (e) { throw new Error(/404/.test(e.message) ? "Riot ID が見つかりません（名前#タグを確かめてください）" : e.message); }
+        if (!a || !a.puuid) throw new Error("Riot ID が見つかりません");
+        puuid = a.puuid;
+      }
+      const r = await collectOne(p.key, { name: p.name, riotId: p.riotId, puuid }, { region: R.regionOfServer(p.server), pro: true });
+      out.ok++; out.added += r.added;
+      R.idsOf(r.list).forEach(x => ids.add(x));
+      await fsSet("review_pros", [[["st", p.key], { at: Date.now(), n: r.list.length, puuid, rid: p.riotId, err: "", sum: R.quickSum(r.list) }]]);
+    } catch (e) {
+      out.ng++;
+      console.warn("[review] プロ " + p.riotId + " の取り込みに失敗: " + e.message);
+      await fsSet("review_pros", [[["st", p.key], Object.assign({}, st, { err: String(e.message || e).slice(0, 120), errAt: Date.now() })]]).catch(() => {});
+    }
+  }
+  return out;
+}
+
 /* ---------------- 全員ぶん ---------------- */
 async function collectAll(reason) {
   const lp = (await fsGet("lp")) || {};
@@ -884,10 +951,14 @@ async function collectAll(reason) {
       R.idsOf(r.list).forEach(x => ids.add(x));
     } catch (e) { ng++; console.warn("[review] " + (m.name || uid) + " の取り込みに失敗: " + e.message); }
   }
+  // プロ（管理コンソール →「TFT振り返り」→「🏆 プロのRiot ID」）
+  let pro = { ok: 0, ng: 0, added: 0 };
+  try { pro = await collectPros(ids); } catch (e) { console.warn("[review] プロの取り込みに失敗: " + e.message); }
+  added += pro.added;
   lobbyIds.forEach(x => ids.add(x));
   let dictN = 0, dictErr = "";
   try { dictN = await updateDict(ids); } catch (e) { dictErr = e.message; }
-  const res = reason + "：" + ok + "人・新しい試合 " + added + "件" + (ng ? "・失敗 " + ng + "人" : "") +
+  const res = reason + "：" + ok + "人" + (pro.ok || pro.ng ? "＋プロ" + pro.ok + "人" : "") + "・新しい試合 " + added + "件" + (ng + pro.ng ? "・失敗 " + (ng + pro.ng) + "人" : "") +
     (dictN ? "・日本語名 +" + dictN : "") + (dictErr ? "・日本語名の更新に失敗（" + dictErr + "）" : "");
   console.log("[review] " + res);
   return res;
