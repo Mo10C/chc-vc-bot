@@ -1127,6 +1127,25 @@ async function collectPros(ids, only) {
   return out;
 }
 
+/* ---------------- チーム対抗戦（battle.html） ----------------
+   期間中のランク戦の [時刻（秒）, 順位]（古い順）だけを lboard_index/battle_games に入れる。
+   点の計算はサイト側（core.js の battleBest・battleScore）。★ 形は core.js の battleRows と同じにすること
+   期間は lboard_index/battle の start・end（管理コンソール →「チーム対抗戦」）。終わって1日たったら書かない */
+async function loadBattlePeriod() {
+  const b = (await fsGet("battle")) || {};
+  const start = Number(b.start) || 0, end = Number(b.end) || 0, now = Date.now();
+  return start && now >= start && (!end || now < end + 86400000) ? { start, end } : null;
+}
+function battleRows(cfg, list) {
+  return (list || []).filter(m => m && m.me && R.qg(m) === "rank" && m.me.pl >= 1 && m.me.pl <= 8 && m.ts >= cfg.start && (!cfg.end || m.ts <= cfg.end))
+    .map(m => [Math.floor(m.ts / 1000), m.me.pl]).sort((a, b) => a[0] - b[0]);
+}
+async function saveBattleGames(map) {
+  const e = Object.entries(map);
+  for (let i = 0; i < e.length; i += 50)   // 1回に送る数を小さく（URL が長くなりすぎないように）
+    await fsSet("battle_games", e.slice(i, i + 50).map(([uid, rows]) => [["users", uid], JSON.stringify(rows)]).concat([[["at"], Date.now()]]));
+}
+
 /* ---------------- 全員ぶん ---------------- */
 async function collectAll(reason) {
   const lp = (await fsGet("lp")) || {};
@@ -1134,12 +1153,21 @@ async function collectAll(reason) {
   const ids = new Set();
   lobbyIds.clear();
   let added = 0, ok = 0, ng = 0;
+  // チーム対抗戦の期間中なら、取り込んだ試合から対抗戦のぶんも作る（失敗しても、取り込みは続ける）
+  let battle = null;
+  const battleMap = {};
+  try { battle = await loadBattlePeriod(); } catch (e) { console.warn("[battle] 設定を読めませんでした: " + e.message); }
   for (const [uid, m] of members) {
     try {
       const r = await collectOne(uid, m);
       added += r.added; ok++;
+      if (battle) battleMap[uid] = battleRows(battle, r.list);
       R.idsOf(r.list).forEach(x => ids.add(x));
     } catch (e) { ng++; console.warn("[review] " + (m.name || uid) + " の取り込みに失敗: " + e.message); }
+  }
+  if (battle) {
+    try { await saveBattleGames(battleMap); console.log("[battle] " + Object.keys(battleMap).length + "人ぶんを集計しました"); }
+    catch (e) { console.warn("[battle] 保存に失敗: " + e.message); }
   }
   // プロ（管理コンソール →「TFT振り返り」→「🏆 プロのRiot ID」）
   let pro = { ok: 0, ng: 0, added: 0 };
@@ -1205,10 +1233,10 @@ function startReviewCollector(client) {
   const t = setInterval(tick, 60 * 1000);
   t.unref && t.unref();
 }
-  return { startReviewCollector, collectAll };
+  return { startReviewCollector, collectAll, battleRows };
 })();
 
-module.exports = { startRisingPoster, postDay, startReviewCollector: ReviewBot.startReviewCollector, collectReviewAll: ReviewBot.collectAll, ranking, renderCard, _rankLabel: rankLabel,
+module.exports = { startRisingPoster, postDay, startReviewCollector: ReviewBot.startReviewCollector, collectReviewAll: ReviewBot.collectAll, _battleRows: ReviewBot.battleRows, ranking, renderCard, _rankLabel: rankLabel,
   // スナップショットの画像投稿（snapshot-poster.js）と共通の部品
   shared: { Canvas, enc, channelFor, channelOf, setGroups, fsGet, fsReady, renderCard, liveAvatars, rankLabel, rankOfAbs, buildMessage, fill, md, wd, MEDAL_TXT,
     setupFonts, loadImg, rankImg, rr, star, clean, fitText, dummyPlayers, DUMMY_NOTE, shiftDay } };
