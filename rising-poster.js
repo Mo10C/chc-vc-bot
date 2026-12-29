@@ -523,7 +523,7 @@ function startRisingPoster(client) {
    TFT振り返り（review.html）の試合を、毎晩みんなのぶん取り込む
 
    index.js から startReviewCollector(client) で起動します（このファイルの下のほう）。
-   ・一定時間ごと（既定 60分・REVIEW_EVERY_MIN で変更可）に、LPランキングの名簿（lboard_index/lp の members）で
+   ・一定時間ごと（既定 30分・REVIEW_EVERY_MIN で変更可）に、LPランキングの名簿（lboard_index/lp の members）で
      puuid が分かっている全員の、新しい試合を Riot から取り込みます
    ・Riot には Cloudflare の Worker（/matches・/match）を通して聞きます（APIキーは Worker にあるので Bot には不要）
    ・Riot の回数制限（2分で100回）にかからないよう、1回ごとに少し待ちます。混んでいたら待ってやり直します
@@ -537,7 +537,7 @@ function startRisingPoster(client) {
    環境変数（Railway の Variables・どれも任意）
      WORKER_URL    Worker のURL（既定 https://tft-riot-proxy.moto-moto-tennis.workers.dev）
      RIOT_REGION   既定 asia
-     REVIEW_EVERY_MIN  何分ごとに取り込むか（既定 60。15〜720）
+     REVIEW_EVERY_MIN  何分ごとに取り込むか（既定 30。15〜720）
                    ※ 23:40〜23:59 は LP の一斉集計（Worker・23:45）と Riot APIキーを取り合うので取り込まない
      REVIEW_FIRST  はじめての人は直近何試合まで取り込むか（既定 40）
    ============================================================= */
@@ -784,7 +784,7 @@ const ReviewBot = (() => {
 
 const WORKER = (process.env.WORKER_URL || "https://tft-riot-proxy.moto-moto-tennis.workers.dev").replace(/\/+$/, "");
 const REGION = process.env.RIOT_REGION || "asia";
-const EVERY_MS = Math.max(15, Math.min(720, parseInt(process.env.REVIEW_EVERY_MIN || "60", 10) || 60)) * 60 * 1000;
+const EVERY_MS = Math.max(15, Math.min(720, parseInt(process.env.REVIEW_EVERY_MIN || "30", 10) || 30)) * 60 * 1000;
 const FIRST = Math.max(5, Math.min(100, parseInt(process.env.REVIEW_FIRST || "40", 10) || 40));
 const GAP_MS = 1300;           // Riot：2分で100回まで → 1.3秒に1回
 const JST = 9 * 3600 * 1000;
@@ -974,7 +974,7 @@ async function collectOne(uid, m, opt) {
    1ドキュメント1MBまでなので、半月ごとに分けて保存する：
      review_<key>            … 名前など ＋ chunks: { "2026-12a": 試合数, ... }
      review_<key>__2026-12a  … その半月の試合 { m: { <matchId>: JSON } }
-   古い試合は1回に PRO_BACK 試合ずつさかのぼって取り込む（Riot の回数制限のため。1時間ごとに続きから） */
+   古い試合は1回に PRO_BACK 試合ずつさかのぼって取り込む（Riot の回数制限のため。次の回に続きから） */
 const PRO_BACK = Math.max(0, Math.min(2000, parseInt(process.env.REVIEW_PRO_BACKFILL || "200", 10) || 0));
 const chunkOf = ts => { const d = new Date((ts || 0) + JST); return d.toISOString().slice(0, 7) + (d.getUTCDate() >= 16 ? "b" : "a"); };
 const nearLp = () => new Date(Date.now() + JST).toISOString().slice(11, 16) >= "23:38";   // LP の一斉集計の前は止める
