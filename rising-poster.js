@@ -871,6 +871,48 @@ function addLobbyIds(raw) {
     (p.units || []).forEach(u => { lobbyIds.add(u.character_id); (u.itemNames || []).forEach(x => typeof x === "string" && lobbyIds.add(x)); });
   });
 }
+/* ---------------- 全試合のLP推移（lp.html のグラフ） ----------------
+   lboard_index/lpgames_<seasonStart か baseline か "all"> の users.<uid> に、ランク戦を
+     [[終わった時刻(秒), 順位, LP(通し値) か null], ...]（古い順）の JSON で入れる。形はサイトの core.js の loadLpGames と同じにすること
+   ★ Riot の試合データにLPの増減は無いので、いちばん新しい試合にLPがまだ付いていなければ、いまのLPを聞いて付ける（実測）。
+     1回の取り込みで2試合以上あったときの途中の試合は null のまま（サイト側で推定と分かるように描く） */
+const LPG_KEEP = 600;
+const PLATFORM = process.env.RIOT_PLATFORM || "jp1";
+let lpg = { doc: "", start: 0, users: {} };
+async function openLpGames(lp) {
+  const day = lp.seasonStart || lp.baseline || "", doc = "lpgames_" + (day || "all");
+  if (lpg.doc === doc) return;
+  const cur = (await fsGet(doc)) || {};
+  // シーズンは開始日の0:00から。基準日しか無いときは、その日の23:45の記録のあとから
+  const start = lp.seasonStart ? Date.parse(day + "T00:00:00+09:00") : day ? Date.parse(day + "T23:45:00+09:00") : 0;
+  lpg = { doc, start, users: cur.users || {} };
+}
+function lpAbs(e) {
+  const base = { IRON: 0, BRONZE: 400, SILVER: 800, GOLD: 1200, PLATINUM: 1600, EMERALD: 2000, DIAMOND: 2400, MASTER: 2800, GRANDMASTER: 2800, CHALLENGER: 2800 }[e && e.tier];
+  if (base == null) return null;
+  return base + (base >= 2800 ? 0 : ({ IV: 0, III: 100, II: 200, I: 300 }[e.rank] || 0)) + (e.leaguePoints | 0);
+}
+async function saveLpGames(uid, m, list) {
+  if (!lpg.doc) return;
+  const before = lpg.users[uid] || "[]", by = {};
+  JSON.parse(before).forEach(g => { by[g[0]] = g; });
+  list.forEach(x => {
+    const sec = Math.floor(x.ts / 1000);
+    if (x.ts >= lpg.start && R.qg(x) === "rank" && x.me.pl >= 1 && x.me.pl <= 8 && !by[sec]) by[sec] = [sec, x.me.pl, null];
+  });
+  const rows = Object.values(by).sort((a, b) => a[0] - b[0]).slice(-LPG_KEEP), last = rows[rows.length - 1];
+  if (!last) return;
+  if (last[2] == null) {
+    try {
+      const es = await api("/rank", { puuid: m.puuid, platform: PLATFORM });
+      last[2] = lpAbs(Array.isArray(es) && es.find(e => e.queueType === "RANKED_TFT"));
+    } catch (e) { console.warn("[lpgames] " + uid + " のLPを読めませんでした: " + e.message); }   // 次の回にもう一度聞く
+  }
+  const s = JSON.stringify(rows);
+  if (s === before) return;
+  await fsSet(lpg.doc, [[["users", uid], s], [["at"], Date.now()]]);
+  lpg.users[uid] = s;
+}
 /* opt.region … 試合リストを聞く地域（海外のプロ用。無ければ RIOT_REGION）
    opt.pro    … プロ：みんなの統計（集計・盤面・名簿）には入れない */
 async function collectOne(uid, m, opt) {
@@ -899,6 +941,9 @@ async function collectOne(uid, m, opt) {
   for (const id of todo) {
     try { const raw = await api("/match", { matchId: id }, R.regionOfMatch(id)); addLobbyIds(raw); const c = R.compact(raw, m.puuid); if (c && c.id) add.push(c); }
     catch (e) { console.warn("[review] " + uid + " " + id + " " + e.message); }
+  }
+  if (!opt.pro) {   // 失敗しても、試合の取り込みは続ける
+    try { await saveLpGames(uid, m, list.concat(add)); } catch (e) { console.warn("[lpgames] " + uid + " の保存に失敗: " + e.message); }
   }
   // 新しい試合が無くても、保存の形が古ければ（盤面の集計が無いなど）書き直す
   if (!add.length && list.length && cur && cur.v === R.VER) return { added: 0, list };
@@ -1130,6 +1175,7 @@ async function collectPros(ids, only) {
 /* ---------------- 全員ぶん ---------------- */
 async function collectAll(reason) {
   const lp = (await fsGet("lp")) || {};
+  try { await openLpGames(lp); } catch (e) { lpg.doc = ""; console.warn("[lpgames] 読み込みに失敗: " + e.message); }
   const members = Object.entries(lp.members || {}).filter(([, m]) => m && m.puuid);
   const ids = new Set();
   lobbyIds.clear();
