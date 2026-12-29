@@ -104,10 +104,64 @@ async function channelFor(client, isTest) {
   try { cfg = await fsGet("lboard_index/botcfg"); } catch (e) { }
   cfg = cfg || {};
   const test = /^\d{15,25}$/.test(String(cfg.testChannelId || "")) ? String(cfg.testChannelId) : TEST_CHANNEL_DEFAULT;
-  const main = process.env.DISCORD_SCHEDULE_CHANNEL_ID || "";
+  // ★ 本番は「開催中の合宿の回」の通知チャンネル（メインメニューの回の設定）。空なら連絡事項
+  const main = await activeChannel();
   const id = (isTest || cfg.testAll) ? test : main;
   if (!id) throw new Error("DISCORD_SCHEDULE_CHANNEL_ID が未設定です（Railway の Variables に、連絡事項チャンネルのIDを入れてください）");
   try { return await client.channels.fetch(id); }
+  catch (e) { throw new Error("チャンネル " + id + " を開けませんでした（IDと、Botがそのチャンネルを見られるか確認してください）"); }
+}
+
+/* ---------------- 合宿の回（Set18／Set19）ごとの投稿先 ----------------
+   ランクアップ・急上昇の通知を、回ごとに別のチャンネルへ出すための仕組み。
+   設定は サイトのメインメニュー →「⚙️ 合宿の回の設定」→ 各回の「通知チャンネルID」（lboard_index/sets の channelId）
+     ・空の回 → 連絡事項（DISCORD_SCHEDULE_CHANNEL_ID）。Set18 は連絡事項に固定
+     ・新しい回（Set19〜）は、新しく作ったチャンネルのIDを入れる
+     ・予定・スナップショット・スタンプ・卒業など「開催中の回だけ」の投稿は、開催中の回のチャンネルへ（channelFor）
+     ・その回のロール（roleIds）を持っている人だけを出す（ロールが空の回は全員）
+     ・同じチャンネルになる回はまとめて1回だけ投稿する
+   回の設定がまだ無いときは、今までどおり 全員を連絡事項へ。 */
+async function activeChannel() {
+  try {
+    const sd = await fsGet("lboard_index/sets");
+    const sets = (sd && Array.isArray(sd.sets)) ? sd.sets : [];
+    const cur = sets.find(s => s && String(s.id) === String(sd.active)) || null;
+    const own = String((cur && cur.channelId) || "").trim();
+    if (/^\d{15,25}$/.test(own)) return own;
+  } catch (e) { }
+  return process.env.DISCORD_SCHEDULE_CHANNEL_ID || "";
+}
+async function setGroups(lp) {
+  let sd = null; try { sd = await fsGet("lboard_index/sets"); } catch (e) { }
+  const main = process.env.DISCORD_SCHEDULE_CHANNEL_ID || "";
+  const sets = (sd && Array.isArray(sd.sets) ? sd.sets : []).filter(s => s && s.id != null && s.enabled !== false);
+  if (!sets.length) return [{ ch: main, label: "", has: () => true }];
+  const by = {};
+  sets.forEach(s => {
+    const own = String(s.channelId || "").trim();
+    const ch = /^\d{15,25}$/.test(own) ? own : main;   // 空の回（Set18 は固定で空）は連絡事項
+    if (ch) (by[ch] = by[ch] || []).push(s);
+  });
+  const mem = (lp && lp.members) || {};
+  const rolesOf = id => (((mem[id] || {}).roles) || []).map(r => String((r && r.id) || r));
+  return Object.entries(by).map(([ch, ss]) => ({
+    ch, label: ss.map(s => s.name || ("Set" + s.id)).join("・"),
+    has: id => ss.some(s => {
+      const want = (s.roleIds || []).map(String);
+      if (!want.length) return true;
+      return rolesOf(id).some(r => want.indexOf(r) >= 0);
+    })
+  }));
+}
+// 回ごとのチャンネルを開く。テスト（isTest）や「本番も実験チャンネルへ」のときは実験チャンネル
+async function channelOf(client, chId, isTest) {
+  let cfg = null;
+  try { cfg = await fsGet("lboard_index/botcfg"); } catch (e) { }
+  cfg = cfg || {};
+  const test = /^\d{15,25}$/.test(String(cfg.testChannelId || "")) ? String(cfg.testChannelId) : TEST_CHANNEL_DEFAULT;
+  const id = (isTest || cfg.testAll) ? test : chId;
+  if (!id) throw new Error("DISCORD_SCHEDULE_CHANNEL_ID が未設定です（Railway の Variables に、連絡事項チャンネルのIDを入れてください）");
+  try { return { ch: await client.channels.fetch(id), test: id === test && id !== chId }; }
   catch (e) { throw new Error("チャンネル " + id + " を開けませんでした（IDと、Botがそのチャンネルを見られるか確認してください）"); }
 }
 
@@ -366,35 +420,44 @@ async function postDay(client, day, opts) {
   if (!lp) throw new Error("LPの記録がありません");
   const c = Object.assign({ total: true, daily: true, top: 6 }, cfg || {});
   const top = Math.max(1, Math.min(10, c.top | 0 || 6));
-  const ch = await channelFor(client, !!opts.force);   // 今すぐ投稿（テスト）は実験チャンネルへ
   const tierEmoji = t => ((((icons || {}).tiers || {})[t] || {}).emoji || "");
   const sent = [];
   // 自動投稿のスイッチ（管理画面「メッセージ」→「🔔 自動投稿のオン・オフ」）。今すぐ投稿（force）は関係なく出す
   const ap = opts.force ? null : ((await fsGet("lboard_index/autopost")) || {});
   const apOn = k => !ap || (typeof ap[k] === "boolean" ? ap[k] : k === "daily");   // 保存が無ければ「今日の急上昇」だけ
-  for (const kind of ["total", "daily"]) {
-    if (!c[kind]) continue;
-    if (!apOn(kind)) { sent.push(kind + ":自動投稿オフ"); continue; }
-    const key = kind === "total" ? "risingTotal" : "risingDaily";
-    const tpl = Object.assign({}, DEFAULT_MSG[key], (msgs || {})[key] || {});
-    if (!opts.force && tpl.pause && day <= tpl.pause) { sent.push(kind + ":一時停止中"); continue; }
-    const { list, base } = opts.dummy
-      ? { list: dummyPlayers(lp, top, day + kind).map((x, i) => Object.assign(x, { gain: (kind === "total" ? 220 : 110) - i * (kind === "total" ? 23 : 14) })), base: lp.baseline || lp.collectFrom || shiftDay(day, -2) }
-      : ranking(lp, day, kind);
-    if (!list.length) { sent.push(kind + ":伸びた人なし"); continue; }
-    const L = list.slice(0, top);
-    const live = await liveAvatars(client, L.map(x => x.id));
-    L.forEach(x => { x.live = live[x.id] || ""; });
-    const png = await renderCard({
-      title: kind === "total" ? "急上昇プレイヤー" : "今日の急上昇",
-      sub: kind === "total" ? "スタート（" + (base ? md(base) : "最初の記録") + "）から " + md(day) + " までの伸び" : md(day) + "（" + wd(day) + "）1日の伸び",
-      list: L, icons, siteUrl: process.env.SITE_URL || ""
-    });
-    const head = { md: md(day), wd: wd(day), date: day, base: base ? md(base) : "", n: L.length };
-    const rows = L.slice(0, 3).map((x, i) => ({ medal: MEDAL_TXT[i], rank: i + 1, name: x.name, gain: x.gain,
-      rankLabel: (tierEmoji(x.rank.tier) ? tierEmoji(x.rank.tier) + " " : "") + rankLabel(x.rank) }));
-    await ch.send({ content: (opts.dummy ? DUMMY_NOTE : "") + buildMessage(tpl, head, rows), files: [{ attachment: png, name: "rising-" + kind + "-" + day + ".png" }] });
-    sent.push(kind + ":" + L.length + "人");
+  // ★ 合宿の回ごとに、その回の人だけのランキングを、その回のチャンネルへ（ダミーは1回だけ）
+  const groups = opts.dummy ? [{ ch: process.env.DISCORD_SCHEDULE_CHANNEL_ID || "", label: "", has: () => true }] : await setGroups(lp);
+  const many = groups.length > 1;
+  for (const gr of groups) {
+    const tag = many ? "[" + gr.label + "] " : "";
+    let ch = null, isTestCh = false;
+    for (const kind of ["total", "daily"]) {
+      if (!c[kind]) continue;
+      if (!apOn(kind)) { sent.push(tag + kind + ":自動投稿オフ"); continue; }
+      const key = kind === "total" ? "risingTotal" : "risingDaily";
+      const tpl = Object.assign({}, DEFAULT_MSG[key], (msgs || {})[key] || {});
+      if (!opts.force && tpl.pause && day <= tpl.pause) { sent.push(tag + kind + ":一時停止中"); continue; }
+      const { list, base } = opts.dummy
+        ? { list: dummyPlayers(lp, top, day + kind).map((x, i) => Object.assign(x, { gain: (kind === "total" ? 220 : 110) - i * (kind === "total" ? 23 : 14) })), base: lp.baseline || lp.collectFrom || shiftDay(day, -2) }
+        : (r => ({ list: r.list.filter(x => gr.has(x.id)), base: r.base }))(ranking(lp, day, kind));
+      if (!list.length) { sent.push(tag + kind + ":伸びた人なし"); continue; }
+      if (!ch) { const o = await channelOf(client, gr.ch, !!opts.force); ch = o.ch; isTestCh = o.test; }   // 今すぐ投稿（テスト）は実験チャンネルへ
+      const L = list.slice(0, top);
+      const live = await liveAvatars(client, L.map(x => x.id));
+      L.forEach(x => { x.live = live[x.id] || ""; });
+      const png = await renderCard({
+        title: kind === "total" ? "急上昇プレイヤー" : "今日の急上昇",
+        sub: kind === "total" ? "スタート（" + (base ? md(base) : "最初の記録") + "）から " + md(day) + " までの伸び" : md(day) + "（" + wd(day) + "）1日の伸び",
+        list: L, icons, siteUrl: process.env.SITE_URL || ""
+      });
+      const head = { md: md(day), wd: wd(day), date: day, base: base ? md(base) : "", n: L.length, set: gr.label };
+      const rows = L.slice(0, 3).map((x, i) => ({ medal: MEDAL_TXT[i], rank: i + 1, name: x.name, gain: x.gain,
+        rankLabel: (tierEmoji(x.rank.tier) ? tierEmoji(x.rank.tier) + " " : "") + rankLabel(x.rank) }));
+      // 実験チャンネルにまとめて出るときは、どの回のぶんか分かるように頭に付ける
+      const where = isTestCh && many ? "🗂 **" + gr.label + "** のぶん\n" : "";
+      await ch.send({ content: (opts.dummy ? DUMMY_NOTE : "") + where + buildMessage(tpl, head, rows), files: [{ attachment: png, name: "rising-" + kind + "-" + day + ".png" }] });
+      sent.push(tag + kind + ":" + L.length + "人");
+    }
   }
   return sent;
 }
@@ -1145,7 +1208,7 @@ function startReviewCollector(client) {
   return { startReviewCollector, collectAll };
 })();
 
-module.exports = { startRisingPoster, startReviewCollector: ReviewBot.startReviewCollector, collectReviewAll: ReviewBot.collectAll, ranking, renderCard, _rankLabel: rankLabel,
+module.exports = { startRisingPoster, postDay, startReviewCollector: ReviewBot.startReviewCollector, collectReviewAll: ReviewBot.collectAll, ranking, renderCard, _rankLabel: rankLabel,
   // スナップショットの画像投稿（snapshot-poster.js）と共通の部品
-  shared: { Canvas, enc, channelFor, fsGet, fsReady, renderCard, liveAvatars, rankLabel, rankOfAbs, buildMessage, fill, md, wd, MEDAL_TXT,
+  shared: { Canvas, enc, channelFor, channelOf, setGroups, fsGet, fsReady, renderCard, liveAvatars, rankLabel, rankOfAbs, buildMessage, fill, md, wd, MEDAL_TXT,
     setupFonts, loadImg, rankImg, rr, star, clean, fitText, dummyPlayers, DUMMY_NOTE, shiftDay } };
